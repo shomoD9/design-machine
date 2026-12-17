@@ -1,0 +1,11 @@
+{
+  "name": "design-machine",
+  "displayName": "Design Machine",
+  "version": "0.4.0",
+  "description": "Finished graphic design with exact text, drawn in code: thumbnails, posters, covers, carousels, GIFs and whole brands. Rendered in your own Chrome; you review each round on a sheet.",
+  "author": { "name": "Shomo", "url": "https://shomo.dev" },
+  "homepage": "https://github.com/shomoD9/design-machine",
+  "repository": "https://github.com/shomoD9/design-machine",
+  "license": "MIT",
+  "keywords": ["design", "graphic-design", "poster", "thumbnail", "brand", "typography", "generative-art", "canvas"]
+}

@@ -1,0 +1,194 @@
+[
+ {
+  "family": "Anton",
+  "file": "Anton-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Archivo",
+  "file": "ArchivoWidths-VF.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Bodoni Moda",
+  "file": "BodoniModaDisplay-VF.ttf",
+  "weight": "400 900",
+  "style": "normal"
+ },
+ {
+  "family": "Bricolage Grotesque",
+  "file": "BricolageGrotesque-CondensedExtraBold.ttf",
+  "weight": "800",
+  "style": "normal"
+ },
+ {
+  "family": "Bricolage Grotesque",
+  "file": "BricolageGrotesque-Medium.ttf",
+  "weight": "500",
+  "style": "normal"
+ },
+ {
+  "family": "DM Mono",
+  "file": "DMMono-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "DM Serif Display",
+  "file": "DMSerifDisplay-Italic.ttf",
+  "weight": "400",
+  "style": "italic"
+ },
+ {
+  "family": "DM Serif Display",
+  "file": "DMSerifDisplay-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Departure Mono",
+  "file": "DepartureMono-Regular.otf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Doto",
+  "file": "Doto-Black.ttf",
+  "weight": "900",
+  "style": "normal"
+ },
+ {
+  "family": "EB Garamond",
+  "file": "EBGaramond.ttf",
+  "weight": "400 800",
+  "style": "normal"
+ },
+ {
+  "family": "Fraunces",
+  "file": "FrauncesSoft-VF.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Geist",
+  "file": "Geist.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Geist Mono",
+  "file": "GeistMono.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Gloock",
+  "file": "Gloock-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "IBM Plex Mono",
+  "file": "IBMPlexMono-Medium.ttf",
+  "weight": "500",
+  "style": "normal"
+ },
+ {
+  "family": "IBM Plex Mono",
+  "file": "IBMPlexMono-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Instrument Serif",
+  "file": "InstrumentSerif-Italic.ttf",
+  "weight": "400",
+  "style": "italic"
+ },
+ {
+  "family": "Inter",
+  "file": "Inter.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Inter Tight",
+  "file": "InterTight.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "JetBrains Mono",
+  "file": "JetBrainsMono-ExtraBold.ttf",
+  "weight": "800",
+  "style": "normal"
+ },
+ {
+  "family": "JetBrains Mono",
+  "file": "JetBrainsMono-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Jost",
+  "file": "Jost-VF.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Libre Caslon Display",
+  "file": "LibreCaslonDisplay-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Libre Caslon Text",
+  "file": "LibreCaslonText-Italic-VF.ttf",
+  "weight": "400 700",
+  "style": "italic"
+ },
+ {
+  "family": "Libre Caslon Text",
+  "file": "LibreCaslonText-VF.ttf",
+  "weight": "400 700",
+  "style": "normal"
+ },
+ {
+  "family": "Libre Franklin",
+  "file": "LibreFranklin-VF.ttf",
+  "weight": "100 900",
+  "style": "normal"
+ },
+ {
+  "family": "Roboto Flex",
+  "file": "RobotoFlex.ttf",
+  "weight": "100 1000",
+  "style": "normal"
+ },
+ {
+  "family": "Rubik Mono One",
+  "file": "RubikMonoOne-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ },
+ {
+  "family": "Space Grotesk",
+  "file": "SpaceGrotesk-Medium.ttf",
+  "weight": "500",
+  "style": "normal"
+ },
+ {
+  "family": "Unbounded",
+  "file": "Unbounded-Black.ttf",
+  "weight": "900",
+  "style": "normal"
+ },
+ {
+  "family": "Unbounded",
+  "file": "Unbounded-Regular.ttf",
+  "weight": "400",
+  "style": "normal"
+ }
+]

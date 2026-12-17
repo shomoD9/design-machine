@@ -1,0 +1,11 @@
+#!/bin/sh
+# graphic — starts the graphic CLI (bin/graphic.js) with whichever JavaScript runtime is at hand.
+#
+# Inside the packaged Design Machine.app this folder sits in Contents/Resources/app/bin, and the
+# app's own Electron binary runs the CLI as plain Node (ELECTRON_RUN_AS_NODE), so users need no
+# Node install. In a source checkout it falls back to `node`. Called by agents, by the app's agent
+# sessions (this folder is on their PATH), and by skills/design-machine/bin/graphic.
+here=$(cd "$(dirname "$0")" && pwd -P)
+mac="$here/../../../MacOS/Electron"
+if [ -x "$mac" ]; then ELECTRON_RUN_AS_NODE=1 exec "$mac" "$here/graphic.js" "$@"; fi
+exec node "$here/graphic.js" "$@"

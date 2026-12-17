@@ -1,0 +1,13 @@
+{
+  "name": "design-machine",
+  "owner": { "name": "Shomo", "url": "https://shomo.dev" },
+  "description": "Design Machine, a Claude Code plugin for designed graphics drawn in code.",
+  "plugins": [
+    {
+      "name": "design-machine",
+      "source": "./",
+      "description": "Finished graphic design with exact text, drawn in code: thumbnails, posters, covers, carousels, GIFs and whole brands.",
+      "category": "design"
+    }
+  ]
+}

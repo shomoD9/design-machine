@@ -1,0 +1,26 @@
+{
+  "name": "design-machine",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Design Machine: a Claude Code plugin for designed graphics drawn in code. dist/ is committed; npm install is only for rebuilding.",
+  "license": "MIT",
+  "repository": "github:shomoD9/design-machine",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node test/smoke.mjs && node --test test/daemon.test.mjs test/images.test.mjs test/renderer.test.mjs test/ping.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
+    "esbuild": "^0.24.2",
+    "gifenc": "^1.0.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "5.6"
+  }
+}
