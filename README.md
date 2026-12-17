@@ -4,7 +4,7 @@ A Claude Code plugin for graphic design with exact text: YouTube thumbnails, pos
 
 Claude writes each piece as a short program that draws on a canvas. Your own Chrome renders it. The engine checks that every word is readable and inside the safe area. You review each round on a sheet, with comments and sliders, and Claude carries your notes into the next round.
 
-It makes no AI images. Photos come from your own files or from open-licensed archives, with credits.
+It makes no AI images. Photos come from your own files or from open-licensed archives, with credits: `graphic image` searches Openverse and Wikimedia Commons over the network and downloads the images it picks. When it wants one particular work, the skill has Claude download it from an open-access archive such as The Met or Wikimedia. Apart from these and the usage count below, which is off unless you allow it, Design Machine sends nothing anywhere.
 
 ## Install
 
