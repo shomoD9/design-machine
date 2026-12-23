@@ -2,6 +2,8 @@
 
 A Claude Code plugin for graphic design with exact text: YouTube thumbnails, posters and flyers, book, album and magazine covers, Instagram posts and carousels, newsletter images, art prints, animated GIFs and whole brands.
 
+[![How Design Machine works: a prompt becomes a program that draws a jazz poster, each word is checked, a comment changes the label colour and a slider changes the record size.](https://raw.githubusercontent.com/shomoD9/design-machine-releases/main/docs/how-it-works.gif)](https://design.statemachines.app/video/demo.mp4)
+
 Claude writes each piece as a short program that draws on a canvas. Your own Chrome renders it. The engine checks that every word is readable and inside the safe area. You review each round on a sheet, with comments and sliders, and Claude carries your notes into the next round.
 
 It makes no AI images. Photos come from your own files or from open-licensed archives, with credits: `graphic image` searches Openverse and Wikimedia Commons over the network and downloads the images it picks. When it wants one particular work, the skill has Claude download it from an open-access archive such as The Met or Wikimedia. Apart from these and the usage count below, which is off unless you allow it, Design Machine sends nothing anywhere.
