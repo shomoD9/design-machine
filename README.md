@@ -1,5 +1,7 @@
 # Design Machine
 
+> **Desma takes the place of Design Machine.** It is a free Mac app in which you and your agent work on the same designs: <https://statemachines.app/desma>. Design Machine stays here as it is.
+
 A Claude Code plugin for graphic design with exact text: YouTube thumbnails, posters and flyers, book, album and magazine covers, Instagram posts and carousels, newsletter images, art prints, animated GIFs and whole brands.
 
 [![How Design Machine works: a prompt becomes a program that draws a jazz poster, each word is checked, a comment changes the label colour and a slider changes the record size.](https://raw.githubusercontent.com/shomoD9/design-machine-releases/main/docs/how-it-works.gif)](https://design.statemachines.app/video/demo.mp4)
