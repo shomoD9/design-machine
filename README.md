@@ -1,6 +1,8 @@
 # Desma
 
-A Mac app where you and your agent work on the same designs. Free and open source.
+Free, local and blazingly fast graphic design toolset for you and your agent.
+
+A Mac app, open source under MIT.
 
 Your agent makes posters, posts, slides, covers and whole brands with exact text. You open the same design and drag, retype, recolour or undo any part of it. Pin a comment on the page and your agent answers it.
 

@@ -4,7 +4,7 @@
     "name": "Shomo",
     "url": "https://shomo.dev"
   },
-  "description": "Desma: you and your agent work on the same designs.",
+  "description": "Free, local and blazingly fast graphic design toolset for you and your agent.",
   "plugins": [
     {
       "name": "desma",
