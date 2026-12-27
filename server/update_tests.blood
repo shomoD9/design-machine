@@ -1,0 +1,192 @@
+// Exercises the daily look for a newer version in update.blood: when the server asks, what it keeps, and what the worker takes for
+// an answer. A small program stands in for the worker, and the archives' stand-in for the web. "blood test server" runs it.
+namespace server
+
+const NOW: u64 = 1000000
+
+// A server with a Home window open, past the first quiet seconds.
+priv fn home_server(root: str, worker: str) -> Server {
+    let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, update_worker: worker.clone(), now: NOW, update_from: 1 }
+    s.homes.push(http.ConnId { slot: 0, gen: 1 })
+    move s
+}
+
+priv fn settle_update(mut s: Server) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    for _ in 0..1000u64 {
+        if s.update_jobs.is_empty() { return }
+        update_tick(mut s)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// How often the stand-in has been started.
+priv fn times_asked(root: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$root/asked") ?? "").len() }
+
+test "only X.Y.Z in digits, up to 20 characters, counts as a version" {
+    for good in ["0.8.0", "10.20.30", "12345678901234.678.9"] { assert release_number(good) }
+    for bad in ["", "1.2", "1.2.3.4", "1..3", "v1.2.3", "1.2.3-beta", "1.2.3 ", "1.2.-3", "1,2,3", "１.2.3", "123456789012345.678.9"] { assert !release_number(bad) }
+    assert update_answer(b"{\"version\":\"0.9.0\"}") == "0.9.0"
+    for bad in ["", "null", "<html>0.9.0</html>", "{\"version\":9}", "{\"version\":\"9\"}", "{\"latest\":\"0.9.0\"}", "[\"0.9.0\"]"] {
+        assert update_answer(std.bytes.of_str(bad)) == ""
+    }
+}
+
+test "the server says what it knows, compares numbers and names only its own address" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-update")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let nothing = "{\"version\":\"$VERSION\",\"latest\":null,\"address\":\"https://statemachines.app/desma\"}"
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            assert call(http.TestReq.get("/api/update").host(HOST)).status == 401
+            assert call(request(.Post, "/api/update")).status == 405
+            let answer = call(request(.Get, "/api/update"))
+            assert answer.status == 200 && answer.body == std.bytes.of_str(nothing)
+            // Asking the server starts nothing by itself.
+            state.with { s => assert s.update_jobs.is_empty() }
+        }
+        for (kept, shown) in [("0.0.9", "null"), (VERSION, "null"), ("1.100.0", "\"1.100.0\""), ("20.0.0", "\"20.0.0\""), ("20.0.0<b>", "null")] {
+            unsynced("$root/update.json", std.bytes.of_str("{\"latest\":\"$kept\",\"asked\":1,\"failed\":false,\"address\":\"https://example.invalid\"}"))?
+            let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN }
+            defer dispose(move s)
+            assert update_text(mut s) == nothing.replace("null", shown)
+            s.update_off = true
+            assert update_text(mut s) == nothing
+        }
+        // A broken file is the same as none.
+        unsynced("$root/update.json", b"{\"latest\":")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN }
+        defer dispose(move s)
+        assert update_text(mut s) == nothing
+    }
+}
+
+test "the server asks once a day, with a Home window open, and keeps the answer over a restart" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-update")?
+        defer temp.close()?
+        let root = temp.path()
+        let worker = stand_in(root, "[ \"$$*\" = update-worker ] || exit 3; printf x >> asked; echo 9.8.7")?
+        {
+            let s = home_server(root, worker)
+            defer dispose(move s)
+            // Without a window nothing is asked, however long the server runs.
+            s.homes.clear()
+            housekeeping(mut s, b"")
+            assert s.update_jobs.is_empty() && !regular("$root/update.json")
+            s.homes.push(http.ConnId { slot: 0, gen: 1 })
+            // A window that has just opened is left alone for a moment.
+            s.update_from = 0
+            update_tick(mut s)
+            assert s.update_jobs.is_empty() && !regular("$root/update.json")
+            s.now += UPDATE_WAIT
+            update_tick(mut s)
+            assert s.update_jobs.len() == 1
+            settle_update(mut s)
+            assert update_text(mut s).contains("\"latest\":\"9.8.7\"")
+            for _ in 0..5u64 { s.now += UPDATE_RETRY; update_tick(mut s) }
+            assert s.update_jobs.is_empty() && times_asked(root) == 1
+        }
+        let kept = std.json.decode<UpdateNote>(std.sys.Fs.read_text("$root/update.json")?)?
+        assert kept.latest == "9.8.7" && !kept.failed && update_due(kept, kept.asked + UPDATE_DAY) && !update_due(kept, kept.asked + UPDATE_DAY - 1)
+        // The clock was ahead when it asked, and is right now.
+        assert update_due(kept, kept.asked - 1)
+        let next = home_server(root, worker)
+        defer dispose(move next)
+        update_tick(mut next)
+        assert next.update_jobs.is_empty() && update_text(mut next).contains("\"latest\":\"9.8.7\"")
+        next.update_note = .Some(UpdateNote { latest: "9.8.7", asked: wall_ms() - UPDATE_DAY })
+        update_tick(mut next)
+        settle_update(mut next)
+        assert times_asked(root) == 2
+    }
+}
+
+test "a failure keeps the known version, waits an hour, and leaves nothing but the one small file" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-update")?
+        defer temp.close()?
+        let root = temp.path()
+        let bodies: Vec<str> = ["exit 1", "echo 9.9.9; exit 1", "echo '<html>'", "echo 9.9", "head -c 4000 /dev/zero", "echo no network >&2; exit 1"]
+        for body in bodies {
+            let worker = stand_in(root, "printf x >> asked; $body")?
+            let s = home_server(root, worker)
+            defer dispose(move s)
+            s.update_note = .Some(UpdateNote { latest: "9.8.7", asked: wall_ms() - UPDATE_DAY })
+            update_tick(mut s)
+            assert s.update_jobs.len() == 1
+            settle_update(mut s)
+            assert s.outbox.is_empty() && update_text(mut s).contains("\"latest\":\"9.8.7\"")
+            let kept = std.json.decode<UpdateNote>(std.sys.Fs.read_text("$root/update.json")?)?
+            assert kept.failed && kept.latest == "9.8.7" && !update_due(kept, kept.asked + UPDATE_RETRY - 1) && update_due(kept, kept.asked + UPDATE_RETRY)
+            update_tick(mut s)
+            assert s.update_jobs.is_empty()
+        }
+        assert times_asked(root) == 6
+        assert std.sys.Fs.list(root)?.len() == 3
+        // A program that is missing and one that never answers count as failures too.
+        let gone = home_server(root, "$root/none")
+        defer dispose(move gone)
+        gone.update_note = .Some(UpdateNote {})
+        update_tick(mut gone)
+        assert gone.update_jobs.is_empty() && !update_due(update_note(mut gone), wall_ms())
+        let silent = home_server(root, stand_in(root, "exec sleep 30")?)
+        defer dispose(move silent)
+        silent.update_note = .Some(UpdateNote {})
+        update_tick(mut silent)
+        silent.now += UPDATE_LIMIT - 1
+        update_tick(mut silent)
+        assert silent.update_jobs.len() == 1
+        silent.now += 1
+        update_tick(mut silent)
+        assert silent.update_jobs.is_empty() && !update_due(update_note(mut silent), wall_ms())
+    }
+}
+
+test "DESMA_NO_UPDATE and a server that stops in the middle ask nothing more" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-update")?
+        defer temp.close()?
+        let root = temp.path()
+        let worker = stand_in(root, "printf x >> asked; exec sleep 30")?
+        {
+            let s = home_server(root, worker)
+            defer dispose(move s)
+            s.update_off = true
+            update_tick(mut s)
+            assert s.update_jobs.is_empty() && !regular("$root/update.json")
+            s.update_off = false
+            update_tick(mut s)
+            for _ in 0..200u64 { if times_asked(root) == 1 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        // The next server finds the attempt in the file and waits like after any failure.
+        let next = home_server(root, worker)
+        defer dispose(move next)
+        update_tick(mut next)
+        assert next.update_jobs.is_empty() && times_asked(root) == 1
+    }
+}
+
+test "the worker asks one fixed address, adds no header of its own and follows no redirect off the site" {
+    provide { std.sys.Host } {
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            Answer { part: "version.json", body: b"{\"version\":\"1.2.3\"}\n", once: true },
+            Answer { part: "version.json", status: 404, body: b"{\"version\":\"1.2.3\"}", once: true },
+            Answer { part: "version.json", status: 302, header: "Location", value: "https://example.invalid/version", once: true },
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf) } {
+            let until = mono_ms() + 5000
+            assert fetch_update(until)? == "1.2.3"
+            let asked = asked_of(shelf, "statemachines")
+            assert asked.len() == 1 && asked[0].url == "https://statemachines.app/desma/version.json" && asked[0].headers == 0
+            assert fetch_update(until)? == ""
+            let led_away: Option<str> = try fetch_update(until)
+            assert led_away.is_none() && asked_of(shelf, "example.invalid").is_empty()
+        }
+    }
+    assert arguments(["update-worker"]).is_some() && arguments(["update-worker", "x"]).is_none() && !HELP.contains("update")
+}

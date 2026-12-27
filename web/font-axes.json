@@ -1,0 +1,40 @@
+{
+  "known": {
+    "Instrument Serif": ":ital@0;1",
+    "Bodoni Moda": ":ital,wght@0,400..900;1,400..900",
+    "Fraunces": ":ital,wght@0,100..900;1,100..900",
+    "EB Garamond": ":ital,wght@0,400..800;1,400..800",
+    "Cormorant": ":ital,wght@0,300..700;1,300..700",
+    "Libre Caslon Display": "",
+    "Gloock": "",
+    "Abril Fatface": "",
+    "Archivo": ":ital,wght@0,100..900;1,100..900",
+    "Hanken Grotesk": ":ital,wght@0,100..900;1,100..900",
+    "Schibsted Grotesk": ":ital,wght@0,400..900;1,400..900",
+    "Bricolage Grotesque": ":wght@200..800",
+    "Familjen Grotesk": ":ital,wght@0,400..700;1,400..700",
+    "Syne": ":wght@400..800",
+    "Unbounded": ":wght@200..900",
+    "Anton": "",
+    "Oswald": ":wght@200..700",
+    "Barlow Condensed": ":wght@400;500;600;700",
+    "Big Shoulders Display": ":wght@100..900",
+    "Six Caps": "",
+    "IBM Plex Mono": ":wght@400;500;600;700",
+    "Space Mono": ":ital,wght@0,400;0,700;1,400;1,700",
+    "DotGothic16": "",
+    "Silkscreen": ":wght@400;700",
+    "Caveat": ":wght@400..700",
+    "UnifrakturCook": ":wght@700",
+    "Noto Serif Bengali": ":wght@100..900",
+    "Hind Siliguri": ":wght@400;500;600;700"
+  },
+  "tries": [
+    ":ital,wght@0,100..900;1,100..900",
+    ":wght@100..900",
+    ":ital,wght@0,400;0,700;1,400",
+    ":wght@400;700",
+    ":ital@0;1",
+    ""
+  ]
+}

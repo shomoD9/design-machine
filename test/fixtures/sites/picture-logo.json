@@ -1,0 +1,170 @@
+{
+  "address": "http://site.test/picture-logo.html",
+  "name": "Atelier Rayon",
+  "title": "Accueil",
+  "description": "Des vélos réparés, vendus avec leur histoire.",
+  "lang": "fr",
+  "scheme": "light",
+  "colours": [
+    {
+      "value": "#FAFAF7",
+      "share": 0.9548,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#FFFFFF",
+      "share": 0.0394,
+      "uses": [
+        "background",
+        "text"
+      ]
+    },
+    {
+      "value": "#20242B",
+      "share": 0.0032,
+      "uses": [
+        "text",
+        "link"
+      ]
+    },
+    {
+      "value": "#D83A34",
+      "share": 0.0026,
+      "uses": [
+        "button"
+      ]
+    }
+  ],
+  "darkColours": [],
+  "fonts": [
+    {
+      "family": "Georgia",
+      "stack": "Georgia, serif",
+      "role": "heading",
+      "size": 48,
+      "weight": 700,
+      "lead": 1.1,
+      "track": 0,
+      "upper": false,
+      "italic": true,
+      "google": false,
+      "files": []
+    },
+    {
+      "family": "Helvetica",
+      "stack": "Helvetica, Arial, sans-serif",
+      "role": "body",
+      "size": 16,
+      "weight": 400,
+      "lead": 1.6,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    },
+    {
+      "family": "Helvetica",
+      "stack": "Helvetica, Arial, sans-serif",
+      "role": "button",
+      "size": 16,
+      "weight": 700,
+      "lead": 1.6,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    }
+  ],
+  "logos": [
+    {
+      "src": "http://site.test/picture/160x40/335577-logo.png",
+      "w": 160,
+      "h": 40,
+      "type": "img",
+      "where": "header",
+      "svg": null,
+      "ground": "#FFFFFF"
+    },
+    {
+      "src": null,
+      "w": 80,
+      "h": 40,
+      "type": "svg",
+      "where": "footer",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\" fill=\"#000000\" stroke=\"none\" viewBox=\"0 0 80 40\"><rect width=\"80\" height=\"40\" rx=\"6\" fill=\"#FFFFFF\"/></svg>",
+      "ground": "#20242B"
+    },
+    {
+      "src": "http://site.test/picture/192x192/335577.png",
+      "w": 192,
+      "h": 192,
+      "type": "icon",
+      "where": "head",
+      "svg": null,
+      "ground": null
+    },
+    {
+      "src": "http://site.test/picture/180x180/335577.png",
+      "w": 180,
+      "h": 180,
+      "type": "icon",
+      "where": "head",
+      "svg": null,
+      "ground": null
+    },
+    {
+      "src": "http://site.test/picture/1200x630/335577-share.png",
+      "w": 1200,
+      "h": 630,
+      "type": "og",
+      "where": "head",
+      "svg": null,
+      "ground": null
+    }
+  ],
+  "pictures": [
+    {
+      "src": "http://site.test/picture/900x420/884422.png",
+      "w": 1440,
+      "h": 420,
+      "alt": "L'atelier"
+    },
+    {
+      "src": "http://site.test/picture/1200x900/aa5533-1200x900.png",
+      "w": 1200,
+      "h": 900,
+      "alt": "Un cadre rouge, en grand"
+    },
+    {
+      "src": "http://site.test/picture/480x480/557733.png",
+      "w": 480,
+      "h": 480,
+      "alt": "Une roue"
+    },
+    {
+      "src": "http://site.test/picture/800x400/224466.png",
+      "w": 800,
+      "h": 400,
+      "alt": "La salle"
+    }
+  ],
+  "words": {
+    "headline": "Un vélo a plusieurs vies",
+    "sub": "Nous réparons ce que d'autres jettent, et nous disons ce que nous avons changé.",
+    "cta": [
+      "Prendre rendez-vous"
+    ],
+    "nav": [
+      "Vélos",
+      "Atelier"
+    ]
+  },
+  "radius": 5,
+  "notes": [
+    "Pictures whose size is only that of the box they stand in, because they fill a background or had not loaded: 1."
+  ]
+}

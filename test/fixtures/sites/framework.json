@@ -1,0 +1,141 @@
+{
+  "address": "http://site.test/framework.html",
+  "name": "Loomstate",
+  "title": "Loomstate",
+  "description": "",
+  "lang": "en",
+  "scheme": "light",
+  "colours": [
+    {
+      "value": "#FFFFFF",
+      "share": 0.8847,
+      "uses": [
+        "background",
+        "text"
+      ]
+    },
+    {
+      "value": "#FDE68A",
+      "share": 0.1033,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#18181B",
+      "share": 0.006,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#4F46E5",
+      "share": 0.0055,
+      "uses": [
+        "button"
+      ]
+    },
+    {
+      "value": "#78350F",
+      "share": 0.0004,
+      "uses": [
+        "text"
+      ]
+    }
+  ],
+  "darkColours": [
+    {
+      "value": "#09090B",
+      "share": 0.8844,
+      "uses": [
+        "background"
+      ],
+      "light": "#FFFFFF"
+    },
+    {
+      "value": "#FAFAFA",
+      "share": 0.006,
+      "uses": [
+        "text"
+      ],
+      "light": "#18181B"
+    },
+    {
+      "value": "#818CF8",
+      "share": 0.0055,
+      "uses": [
+        "button"
+      ],
+      "light": "#4F46E5"
+    },
+    {
+      "value": "#FFFFFF",
+      "share": 0.0003,
+      "uses": [
+        "text"
+      ],
+      "light": "#FFFFFF"
+    }
+  ],
+  "fonts": [
+    {
+      "family": "Instrument Sans",
+      "stack": "__Instrument_Sans_a1b2c3, __Instrument_Sans_Fallback_a1b2c3, sans-serif",
+      "role": "heading",
+      "size": 80,
+      "weight": 600,
+      "lead": 1,
+      "track": -0.025,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": [
+        "http://site.test/fonts/instrument-sans.woff"
+      ]
+    },
+    {
+      "family": "Instrument Sans",
+      "stack": "__Instrument_Sans_a1b2c3, __Instrument_Sans_Fallback_a1b2c3, sans-serif",
+      "role": "body",
+      "size": 20,
+      "weight": 400,
+      "lead": 1.5,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": [
+        "http://site.test/fonts/instrument-sans.woff"
+      ]
+    },
+    {
+      "family": "pixelFont",
+      "stack": "__pixelFont_d4e5f6",
+      "role": "button",
+      "size": 14,
+      "weight": 400,
+      "lead": 1.429,
+      "track": 0,
+      "upper": true,
+      "italic": false,
+      "google": false,
+      "files": [
+        "http://site.test/fonts/DepartureMono-Regular.otf"
+      ]
+    }
+  ],
+  "logos": [],
+  "pictures": [],
+  "words": {
+    "headline": "Weave it",
+    "sub": "Patterns for hand looms, written as code.",
+    "cta": [
+      "Open the loom"
+    ],
+    "nav": []
+  },
+  "radius": 10,
+  "notes": [
+    "\"pixelFont\" is a name from the site's code. The typeface's own name is not on the page."
+  ]
+}

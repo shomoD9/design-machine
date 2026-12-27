@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- A cookie banner over half the screen, a second one that pushes the header down, a chat bubble and a bar that sells something.
+     None of them is the brand. The header is sticky and is part of it. Read by scripts/read-site.mjs. -->
+<html lang="en" class="has-cookie-banner">
+<head>
+<meta charset="utf-8">
+<title>Fernhill Pottery | Bowls and plates</title>
+<style>
+  body { margin: 0; background: #F3EFE6; color: #2B2620; font: 17px/1.6 "Hoefler Text", Georgia, serif; }
+  .topbar { position: sticky; top: 0; display: flex; gap: 20px; padding: 20px 40px; background: #2F4A3C; }
+  .topbar a { color: #F3EFE6; text-decoration: none; }
+  main { padding: 80px 40px; }
+  h1 { font-size: 60px; line-height: 1; margin: 0 0 24px; }
+  .cta { display: inline-block; padding: 12px 24px; background: #B4532A; color: #FFF; border-radius: 4px; text-decoration: none; }
+  .consent { position: fixed; left: 0; right: 0; bottom: 0; height: 50vh; background: #0057FF; color: #FFF000; font: 700 20px/1.4 Verdana; padding: 40px; z-index: 99; }
+  .consent button { background: #00E676; color: #000; border: 0; padding: 20px 40px; border-radius: 30px; }
+  .chat { position: fixed; right: 20px; bottom: 20px; width: 60px; height: 60px; border-radius: 50%; background: #FF00AA; z-index: 100; }
+  .sale { position: sticky; top: 64px; background: #FFEE00; padding: 12px; }
+  .cookie-notice { background: #C0FFEE; padding: 20px; height: 240px; }
+  .cookie-notice button { background: #00703C; color: #FFF; }
+  .actions { position: sticky; top: 0; margin-left: auto; }
+  .actions a { display: inline-block; padding: 8px 16px; background: #E8B04A; color: #2B2620; }
+</style>
+</head>
+<body>
+  <div class="cookie-notice" role="region"><h2>Cookies on Fernhill</h2><button>Accept additional cookies</button></div>
+  <div class="topbar"><nav><a href="/bowls">Bowls</a> <a href="/plates">Plates</a> <a href="/studio">The studio</a></nav>
+    <a href="/"><svg width="90" height="30" viewBox="0 0 90 30"><circle cx="15" cy="15" r="15" fill="#E8B04A"/></svg></a>
+    <header><div class="actions"><a href="/visit">Book a visit</a></div></header></div>
+  <div class="sale">Last days: everything must go <a href="/sale">Shop the sale</a></div>
+  <main>
+    <h1>Bowls that are used every day</h1>
+    <p>Thrown in Fernhill, fired once a month and signed underneath.</p>
+    <a class="cta" href="/shop">See this month's bowls</a>
+  </main>
+  <div class="consent" role="dialog"><h1>We value your privacy</h1><p>We and our 842 partners store cookies on your device.</p>
+    <img src="/picture/600x400/0057ff.png" alt="A cookie"><button>Accept all</button><button>Manage</button></div>
+  <div class="chat"><button>Chat</button></div>
+</body>
+</html>

@@ -1,0 +1,303 @@
+// Tracks the sessions on each design for routes.blood, and gives the live window their public fields.
+// Cold designs' links are read only when a request needs them. Active calls belong to HTTP connections.
+namespace server
+
+const LINK_AGE: u64 = 12 * 60 * 60 * 1000
+const BUSY_MS: u64 = 8000
+// How far the times in links.json may be behind the ones in memory.
+const LINK_LAG: u64 = 60000
+
+@derive(std.Json)
+pub struct Session {
+    pub key: str = ""
+    pub agent: str = ""
+    // MCP supplies a process key as well, so closing its input can end its links.
+    pub owner: str = ""
+    // The caller's app and whether Claude Code supplied the implicit name. Old callers have neither field.
+    pub app: str = ""
+    pub claude_code: bool = false
+}
+
+// Leave room for the request line and the other headers beside the hex-encoded session.
+pub const SESSION_HEADER_LIMIT: u64 = http.MAX_HEAD - 1024
+
+@derive(std.Json)
+pub struct SessionLink {
+    pub id: str
+    pub agent: str
+    pub since: u64
+    pub seen: u64
+    pub key: str = ""
+    pub owners: Vec<str> = []
+    pub until: u64 = 0
+}
+
+// A local or remote upload may spend longer than one HTTP request reading bytes.
+pub struct UploadLink { design: str, link: str, key: str, until: u64 }
+
+pub struct LinkCall {
+    pub design: str
+    pub link: str
+    pub conn: http.ConnId
+    pub listening: bool
+}
+
+pub fn session_digest(kind: str, value: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$kind:$value"))) }
+
+pub fn cli_session(agent: str) -> Session needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLAUDE_CODE_SESSION_ID") is .Some(id) {
+        return Session { key: session_digest("claude", id), agent: if agent.is_empty() { "Claude" } else { agent.clone() },
+            claude_code: agent.is_empty() }
+    }
+    if agent.is_empty() { Session {} } else { Session { key: session_digest("name", agent), agent: agent.clone() } }
+}
+
+// Use the client name in connection settings and keep the display name on design links and steps.
+pub fn registration_name(who: Session) -> str {
+    if who.claude_code && who.agent == "Claude" { "claude-code" } else { who.agent.clone() }
+}
+
+pub fn wire_session(header: str) -> Session fails { Refused } {
+    if header.is_empty() { return Session {} }
+    if header.len() <= SESSION_HEADER_LIMIT && (try std.text.from_hex(header)) is .Ok(bytes) {
+        if (try std.json.decode_bytes<Session>(bytes)) is .Ok(who) && session_key(who.key)
+            && (who.owner.is_empty() || session_key(who.owner)) && agent_name(who.agent) { return move who }
+    }
+    fail Refused { status: 400, message: "Send a valid desma session header." }
+}
+
+priv fn session_key(key: str) -> bool { key.len() == 64 && std.enc.is_lower_hex(key) }
+
+priv fn link_path(root: str, id: str) -> str { "${design_dir(root, id)}/links.json" }
+
+priv fn read_links(root: str, id: str) -> Vec<SessionLink> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(link_path(root, id), 1048576) else { return [] }
+    (try std.json.decode_bytes<Vec<SessionLink>>(bytes.view_of())).ok() ?? []
+}
+
+priv fn cached_links(mut s: Server, id: str) -> Vec<SessionLink> needs { std.sys.Fs } {
+    if s.links.get_cloned(id) is .Some(list) { return move list }
+    let list = read_links(s.root, id)
+    s.links.insert(id.clone(), list.clone())
+    list
+}
+
+// A link that is lost with the power comes back with the session's next call, so nobody waits for a sync here.
+priv fn save_links(mut s: Server, id: str, list: Vec<SessionLink>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    unsynced(link_path(s.root, id), std.bytes.of_str(std.json.encode(list)))?
+    s.links.insert(id.clone(), list.clone())
+    let _ = s.links_due.remove(id)
+}
+
+// Write the lists in which only a time moved: after a while, or all of them before the server stops.
+pub fn write_due_links(mut s: Server, stopping: bool) needs { std.sys.Fs } {
+    for id in s.links_due.keys_view().to_vec() {
+        if !stopping && (s.links_due.get_cloned(id) ?? 0) > s.now { continue }
+        let _ = s.links_due.remove(id)
+        // A design that was deleted in the meantime has no list any more.
+        if s.links.get_cloned(id) is .Some(list) { let _ = try save_links(mut s, id, list) }
+    }
+}
+
+pub fn newest_link(mut s: Server, id: str, now: u64) -> str needs { std.sys.Fs } {
+    let list = cached_links(mut s, id)
+    let seen: u64 = 0
+    let name = ""
+    for item in list {
+        if item.seen + LINK_AGE > now && item.seen > seen {
+            seen = item.seen
+            name = item.agent.clone()
+        }
+    }
+    name
+}
+
+pub fn links_json(mut s: Server, id: str, now: u64) -> str needs { std.sys.Fs } {
+    let list = cached_links(mut s, id).filter { item => item.seen + LINK_AGE > now }
+    list.sort_by { a, b => b.seen.cmp(a.seen) }
+    let lines: Vec<str> = []
+    for item in list {
+        let busy = item.until > now || active_link(s, id, item.id)
+        let listening = listens(s, id, item.id)
+        lines.push("{\"id\":${quoted(item.id)},\"agent\":${quoted(item.agent)},\"since\":${item.since},\"seen\":${item.seen},\"busy\":$busy,\"listening\":$listening}")
+    }
+    "[${std.text.join(lines, ",")}]"
+}
+
+priv fn emit_links(mut s: Server, id: str, now: u64) needs { std.sys.Fs } {
+    s.check_home = 1
+    if !(s.windows.any { window => window.design == id }) { return }
+    let data = links_json(mut s, id, now)
+    for window in s.windows.clone() {
+        if window.design == id { event_to(mut s, window.conn, "links", data) }
+    }
+}
+
+pub fn begin_link(mut s: Server, id: str, who: Session, conn: http.ConnId, listening: bool)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.sys.IoError } {
+    if who.key.is_empty() { return }
+    let now = wall_ms()
+    let list = cached_links(mut s, id)
+    let idx = list.find_index { item => item.key == who.key && item.seen + LINK_AGE > now }
+    let made = idx.is_none()
+    let i = if idx is .Some(found) { found } else {
+        list.push(SessionLink { id: random_hex(16)?, key: who.key.clone(), since: now, seen: now, agent: who.agent.clone() })
+        list.len() - 1
+    }
+    let link = list[i].id.clone()
+    let active = active_link(s, id, link)
+    let hearing = listens(s, id, link)
+    let renamed = list[i].agent != who.agent
+    let joined = !who.owner.is_empty() && !list[i].owners.contains(who.owner)
+    let changed = made || renamed || if listening { !hearing } else { !active && list[i].until <= now }
+    let previous = newest_link(mut s, id, now)
+    list[i].agent = who.agent.clone()
+    list[i].seen = now
+    if joined { list[i].owners.push(who.owner.clone()) }
+    // Keep the latest caller first when calls arrived in the same millisecond.
+    let recent = list[i].clone()
+    let ordered: Vec<SessionLink> = [recent]
+    for item in list { if item.id != link { ordered.push(item.clone()) } }
+    // Most calls move a time and nothing else. The file gets that later, so that the command does not wait for it.
+    if made || renamed || joined { save_links(mut s, id, ordered)? } else {
+        s.links.insert(id.clone(), move ordered)
+        if !s.links_due.contains(id) { s.links_due.insert(id.clone(), s.now + LINK_LAG) }
+    }
+    // An active link can acquire an app after the caller or server upgrades.
+    register_link_client(mut s, who, made)
+    // A new call can restore a removed session while its older request is still waiting.
+    if made {
+        for wait in s.waits {
+            if wait.design != id || wait.key != who.key { continue }
+            s.link_calls = s.link_calls.filter { call => call.conn != wait.conn }
+            s.link_calls.push(LinkCall { design: id.clone(), link: link.clone(), conn: wait.conn, listening: true })
+        }
+    }
+    s.link_calls.push(LinkCall { design: id.clone(), link, conn, listening })
+    if changed { emit_links(mut s, id, now) }
+    else if previous != who.agent { s.check_home = 1 }
+}
+
+// A planned draw already linked this session on receipt. Its worker must not recreate a removed link.
+pub fn extend_link(mut s: Server, id: str, link: str, conn: http.ConnId) needs { std.sys.Fs, std.sys.Clock } {
+    if link.is_empty() { return }
+    let now = wall_ms()
+    let list = cached_links(mut s, id)
+    if (list.any { item => item.id == link && item.seen + LINK_AGE > now }) {
+        s.link_calls.push(LinkCall { design: id.clone(), link: link.clone(), conn, listening: false })
+    }
+}
+
+// A close can follow a normal answer. Only the first completion changes the cooldown. `heard` says that a wait ended with
+// comments, which the session now works on. A wait that ended without any leaves the session as it was.
+pub fn end_links(mut s: Server, conn: http.ConnId, heard: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let calls = s.link_calls.filter { call => call.conn == conn }
+    if calls.is_empty() { return }
+    s.link_calls = s.link_calls.filter { call => call.conn != conn }
+    let now = wall_ms()
+    for call in calls {
+        let list = cached_links(mut s, call.design)
+        let .Some(i) = list.find_index { item => item.id == call.link } else { continue }
+        let works = !call.listening || heard
+        let starts = call.listening && heard && list[i].until <= now && !active_link(s, call.design, call.link)
+        if works {
+            list[i].until = now + BUSY_MS
+            s.links.insert(call.design.clone(), move list)
+        }
+        if starts || (call.listening && !listens(s, call.design, call.link)) { emit_links(mut s, call.design, now) }
+    }
+}
+
+pub fn unlink_design(mut s: Server, id: str, link: str, now: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = cached_links(mut s, id)
+    let list = old.filter { item => item.id != link }
+    if list.len() != old.len() {
+        remember_unlinked_waits(s, id, link, now)?
+        save_links(mut s, id, list)?
+        emit_links(mut s, id, now)
+    }
+}
+
+// A session waits for comments on a design.
+priv fn listens(s: Server, id: str, link: str) -> bool {
+    s.link_calls.any { call => call.design == id && call.link == link && call.listening }
+}
+
+// A session works on a design. Waiting for the person is no work: a window that shows it would say so for as long as the wait lasts.
+priv fn active_link(s: Server, id: str, link: str) -> bool {
+    (s.link_calls.any { call => call.design == id && call.link == link && !call.listening })
+        || (s.uploads.values_view().any { call => call.design == id && call.link == link })
+}
+
+pub fn upload_link(mut s: Server, id: str, who: Session, conn: http.ConnId, ticket: str, done: bool)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.sys.IoError } {
+    if who.key.is_empty() || ticket.len() != 32 || !std.enc.is_lower_hex(ticket) {
+        fail Refused { status: 400, message: "Send the upload's session and ticket." }
+    }
+    if done {
+        if s.uploads.get_cloned(ticket) is .Some(work) && work.key == who.key && work.design == id {
+            let _ = s.uploads.remove(ticket)
+            extend_link(mut s, id, work.link, conn)
+        }
+        return
+    }
+    if s.uploads.len() >= 64 { fail Refused { status: 429, message: "Too many uploads are underway. Try again." } }
+    begin_link(mut s, id, who, conn, false)?
+    for call in s.link_calls {
+        if call.design == id && call.conn == conn {
+            s.uploads.insert(ticket.clone(), UploadLink { design: id.clone(), link: call.link.clone(), key: who.key.clone(), until: s.now + 90000 })
+        }
+    }
+}
+
+pub fn links_tick(mut s: Server) needs { std.sys.Fs, std.sys.Clock } {
+    for ticket in s.uploads.keys_view().to_vec() {
+        if s.uploads.get_cloned(ticket) is .Some(item) && item.until <= s.now { let _ = s.uploads.remove(ticket) }
+    }
+    write_due_links(mut s, false)
+    if s.links.is_empty() { return }
+    let now = wall_ms()
+    for id in s.links.keys_view().to_vec() {
+        let list = s.links.get_cloned(id) ?? []
+        let current = list.filter { item => item.seen + LINK_AGE > now }
+        let changed = current.len() != list.len()
+        for item in mut current {
+            if item.until != 0 && item.until <= now && !active_link(s, id, item.id) {
+                item.until = 0
+                changed = true
+            }
+        }
+        if changed {
+            s.links.insert(id.clone(), current.clone())
+            emit_links(mut s, id, now)
+            if current.len() != list.len() { let _ = try save_links(mut s, id, current) }
+        }
+    }
+}
+
+// End links after EOF, including those saved by an earlier server process.
+pub fn end_session(mut s: Server, who: Session) needs { std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    if who.owner.is_empty() { fail Refused { status: 400, message: "Send the MCP process's session header." } }
+    let now = wall_ms()
+    for folder in ["designs", "brands", "templates"] {
+        for entry in std.sys.Fs.list("${s.root}/$folder")? {
+            if entry.kind != .Dir || !valid_id(entry.name) { continue }
+            let id = entry.name
+            let list = s.links.get_cloned(id) ?? read_links(s.root, id)
+            let kept: Vec<SessionLink> = []
+            let changed = false
+            for saved in list {
+                let item = saved.clone()
+                if item.key == who.key && item.owners.contains(who.owner) {
+                    changed = true
+                    item.owners = item.owners.filter { owner => owner != who.owner }
+                    if item.owners.is_empty() { continue }
+                }
+                kept.push(item.clone())
+            }
+            if !changed { continue }
+            save_links(mut s, id, kept)?
+            if list.len() != kept.len() { emit_links(mut s, id, now) }
+        }
+    }
+}

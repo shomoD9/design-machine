@@ -1,0 +1,233 @@
+// The server's side of the slow work for a brand. The server waits for nobody, so a website, a kit, the guidelines and the picture
+// of a starter are each made by a process of their own ("desma work", kitwork.blood). routes.blood begins a job with the functions
+// here and holds the connection, process.blood calls kits_tick while there are jobs and ends the processes with the server, and
+// designs.blood tells kit_disconnected who has left.
+//
+// One website is read at a time, and beside it one of the other jobs. Each job has a folder in work/ of the state folder. It goes
+// when the job ends, and a new server empties work/ when it starts.
+namespace server
+
+// A website has this long from the moment its process starts. The page itself ends after 12 seconds.
+pub const SITE_MS: u64 = 20000
+// A kit of 60 things takes a few seconds. This is for a Mac that is busy with something else.
+pub const KIT_MS: u64 = 120000
+priv const MAX_KIT_JOBS: u64 = 64
+
+pub struct KitJob {
+    pub job: str
+    pub conn: http.ConnId
+    pub folder: str
+    // The path of a starter's picture, which another job may have made by the time this one starts.
+    pub made: str = ""
+    pub errand: std.bytes.Bytes
+    // Empty until its turn comes. A process cannot be copied, and a list is how Blood holds one or none.
+    pub child: Vec<std.sys.IoChild> = []
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub said: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub due: u64 = 0
+    // Nobody waits for it any more.
+    pub gone: bool = false
+}
+
+// Put a job at the end of the line. Its connection stays open until the answer is there.
+priv fn ask_kit(mut s: Server, errand: KitErrand, conn: http.ConnId, made: str = "") -> () needs { std.sys.Random, Native } fails { Refused } {
+    if s.kits.len() >= MAX_KIT_JOBS { fail Refused { status: 429, message: "Too many brands are being worked on. Wait for some of them." } }
+    let whole = errand.clone()
+    whole.folder = "${s.root}/work/${random_hex(16)?}"
+    whole.root = s.root.clone()
+    whole.server = this_server(s)
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(whole))
+    s.kits.push(KitJob { job: whole.job.clone(), conn, folder: whole.folder.clone(), made: made.clone(), errand: move input })
+}
+
+priv fn kit_errand(job: str) -> KitErrand { KitErrand { job: job.clone(), root: "", server: Endpoint { url: "", port: 0, token: "", pid: 0, version: "" }, folder: "" } }
+
+// Read a website into a new brand. Only the command and the tool may ask for one on this Mac or its network.
+pub fn start_site(mut s: Server, value: std.json.Cursor, local: bool, conn: http.ConnId) -> () needs { std.sys.Random, Native } fails { Refused, std.json.Bad } {
+    let errand = kit_errand("site")
+    errand.address = needed_argument(value, "address")?.trim().clone()
+    errand.name = text_argument(value, "name")?.trim().clone()
+    if errand.address.len() > 4096 { fail Refused { status: 400, message: "Give an address of at most 4096 bytes." } }
+    if errand.name.len() > 512 { fail Refused { status: 400, message: "Give the brand a name of 1 to 512 bytes." } }
+    errand.local = local && yes_argument(value, "local")?
+    ask_kit(mut s, errand, conn)?
+}
+
+// The kit or the guidelines of a brand, from its record as it is at this moment.
+pub fn start_kit(mut s: Server, job: str, brand: str, conn: http.ConnId) -> () needs { std.sys.Fs, std.sys.Random, Native } fails { Refused } {
+    require_brand(s.root, brand)?
+    open_design(mut s, brand)?
+    let errand = kit_errand(job)
+    errand.brand = brand.clone()
+    errand.record = design_js("record", [brand.clone()])?
+    ask_kit(mut s, errand, conn)?
+}
+
+// ---- The starters: web/starter-brands/<id>.json, each a brand whole
+
+priv fn starter_path(s: Server, id: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let path = "${s.web}/starter-brands/$id.json"
+    if !valid_id(id) || !regular(path) { fail Refused { status: 404, message: "There is no starter called $id." } }
+    path
+}
+
+// Its brand document. The file holds that, or a record with it inside.
+pub fn starter_design(s: Server, id: str) -> (str, str) needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(starter_path(s, id)?, MAX_BODY)?
+    let whole = std.json.Cursor.new(bytes.view_of())
+    let design = whole.opt_field("design")? ?? whole
+    (design.field("name")?.as_str()?, raw(design)?)
+}
+
+pub fn starter_list(s: Server) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    if (try std.sys.Fs.list("${s.web}/starter-brands")) is .Ok(entries) {
+        for entry in entries {
+            if !entry.name.ends_with(".json") { continue }
+            let id = entry.name[0..entry.name.len() - 5]
+            // One that cannot be read is left out, so that the others are still there.
+            let read: Option<(str, str)> = try starter_design(s, id)
+            if read is .Some(starter) {
+                found.push("{\"id\":${quoted(id)},\"name\":${quoted(starter.0)},\"picture\":\"/api/brands/starters/$id/picture\"}")
+            }
+        }
+    }
+    found.sort()
+    "[${std.text.join(found, ",")}]"
+}
+
+priv fn starter_picture(path: str) -> http.Response needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BODY)?
+    http.Response.bytes(200, bytes.into_vec()).with_content_type("image/png").with_header("Cache-Control", "no-cache")
+}
+
+// The picture is kept under the hash of the starter and of this version, which may draw it in another way.
+pub fn start_starter(mut s: Server, id: str, conn: http.ConnId) -> Option<http.Response>
+needs { std.sys.Fs, std.sys.Random, Native } fails { Refused, std.sys.IoError } {
+    let text = std.sys.Fs.read_regular_bounded_nofollow(starter_path(s, id)?, MAX_BODY)?.to_str() ?? fail Refused { status: 500, message: NOT_TEXT }
+    let made = "${s.root}/starters/$id-${print_of(std.bytes.of_str("$VERSION$text"))}.png"
+    if regular(made) { return .Some(starter_picture(made)?) }
+    let errand = kit_errand("starter")
+    errand.record = text
+    ask_kit(mut s, errand, conn, made)?
+    .None
+}
+
+// ---- The line
+
+priv fn launch_kit(mut s: Server, i: u64) -> () needs { std.sys.Process, std.sys.Fs, Native } fails { Refused, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(s.kits[i].folder, 0o700)?
+    // Tests put a program of their own in its place, as they do for the one that draws.
+    let program = if s.work.is_empty() { executable()? } else { s.work.clone() }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(std.sys.Command { program, args: ["work"], cwd: s.root.clone(), env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, options)?
+    s.kits[i].child.push(move child)
+    s.kits[i].due = s.now + if s.kits[i].job == "site" { SITE_MS } else { KIT_MS }
+}
+
+// Give the process its errand and take what it has said. True when its answer is there or it has ended.
+priv fn kit_done(mut item: KitJob) -> bool needs { std.sys.Process } {
+    // Look for the end first. What the process said before it is still in the pipe then.
+    let ended = (item.child[0].try_wait() ?? .None).is_some()
+    if !ended && !item.errand.is_empty() {
+        while !item.errand.is_empty() {
+            let sent = item.child[0].write_some(item.errand.view_of()) ?? 0
+            if sent == 0 { break }
+            item.errand.consume(sent)
+        }
+        if item.errand.is_empty() { item.child[0].close_stdin() }
+    }
+    for _ in 0..64u64 { if (item.child[0].read_stdout_within(mut item.output, 0) ?? 0) == 0 { break } }
+    for _ in 0..16u64 {
+        if (item.child[0].read_stderr_within(mut item.said, 0) ?? 0) == 0 { break }
+        if item.said.len() > 16384 { item.said.consume(item.said.len() - 4096) }
+    }
+    let said = item.output.view_of()
+    ended || said.len > MAX_BODY || (said.len > 0 && said[said.len - 1] == '\n')
+}
+
+priv fn kit_reply(s: Server, item: KitJob) -> http.Response needs { std.sys.Fs } {
+    try {
+        let value = std.json.Cursor.new(item.output.view_of())
+        let status = value.field("status")?.as_u64()?
+        if status == 200 {
+            if item.job == "guidelines" {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow("${item.folder}/guidelines.html", MAX_BODY)?
+                // The page has its own small script, and a brand's words may hold anything. So it gets no address of its own, no
+                // requests but the two of Google Fonts, and no way to the session of the app.
+                return http.Response.bytes(200, bytes.into_vec()).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+                    .with_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; img-src data:; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src data: https://fonts.gstatic.com; script-src 'unsafe-inline'")
+            }
+            if item.job == "starter" {
+                std.sys.Fs.rename("${item.folder}/picture.png", item.made)?
+                return starter_picture(item.made)?
+            }
+            return response(if item.job == "site" { 201 } else { 200 }, raw(value.field("answer")?)?)
+        }
+        let why = value.field("error")?.as_str()?
+        if status >= 400 && status < 600 { return error_reply(status.to_u16(), why) }
+    } catch { _ => () }
+    error_reply(502, match item.job {
+        "site" => "The website could not be read, because desma broke off. Try it again."
+        "export" => "The export broke off. Try it again."
+        _ => "The page broke off before it was ready. Try it again."
+    })
+}
+
+// One turn: pass on the answers that are there, end what nobody waits for or what takes too long, and start the next in each line.
+pub fn kits_tick(mut s: Server, date: [u8]) needs { std.sys.Process, std.sys.Fs, Native } {
+    let i: u64 = 0
+    while i < s.kits.len() {
+        let running = !s.kits[i].child.is_empty()
+        let done = running && !s.kits[i].gone && kit_done(mut s.kits[i])
+        if !done && !s.kits[i].gone && (!running || s.now < s.kits[i].due) { i += 1; continue }
+        let old = s.kits.remove(i) catch { std.NotFound { .. } => break }
+        if !old.gone {
+            let reply = if done { kit_reply(s, old) } else {
+                error_reply(504, match old.job {
+                    "site" => "That website took longer than 20 seconds to read. Try it again."
+                    "export" => "The export took longer than two minutes. Try it again."
+                    _ => "The page took longer than two minutes. Try it again."
+                })
+            }
+            finish_drawing(mut s, old.conn, move reply, date)
+        }
+        let KitJob { child, folder, .. } = move old
+        // This ends the process with everything it started, and is no more than tidying up when it has ended by itself.
+        child.drain_with { move one => std.sys.IoChild.abort(move one) }
+        let _ = try std.sys.Fs.remove_tree(folder)
+    }
+    for sites in [true, false] {
+        while !(s.kits.any { item => !item.child.is_empty() && (item.job == "site") == sites }) {
+            let .Some(next) = s.kits.find_index { item => (item.job == "site") == sites } else { break }
+            // The picture of a starter may have been made for somebody else meanwhile.
+            let ready = !s.kits[next].made.is_empty() && regular(s.kits[next].made)
+            if !ready {
+                let started: Option<()> = try launch_kit(mut s, next)
+                if started.is_some() { break }
+            }
+            let old = s.kits.remove(next) catch { std.NotFound { .. } => break }
+            let reply: Option<http.Response> = if ready { (try starter_picture(old.made)).ok() } else { .None }
+            finish_drawing(mut s, old.conn, reply ?? error_reply(503, "The program that works on brands could not be started. Check that desma is still in its place."), date)
+            let KitJob { child, folder, .. } = move old
+            child.drain_with { move one => std.sys.IoChild.abort(move one) }
+            let _ = try std.sys.Fs.remove_tree(folder)
+        }
+    }
+}
+
+// Forget the job of a caller that has gone. The next turn ends its process.
+pub fn kit_disconnected(mut s: Server, conn: http.ConnId) {
+    for item in mut s.kits { if item.conn == conn { item.gone = true } }
+}
+
+// Called once at startup, when this process holds the state folder's lock and so nothing in work/ is in use.
+pub fn clear_work(root: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list("$root/work")) is .Ok(entries) {
+        for entry in entries {
+            if entry.kind == .Dir && entry.name.len() == 32 && std.enc.is_lower_hex(entry.name) { let _ = try std.sys.Fs.remove_tree("$root/work/${entry.name}") }
+        }
+    }
+}

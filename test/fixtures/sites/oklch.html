@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- Colours in oklch(), lab(), color() and color-mix(), in layers, with a .dark rule that sets the variables. Read by scripts/read-site.mjs. -->
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Wattwerk</title>
+<style>
+  @layer base {
+    :root { --ground: oklch(0.985 0.002 247); --ink: oklch(0.21 0.034 264); --primary: oklch(0.55 0.22 263); --line: oklch(0.21 0.034 264 / 12%); }
+    .dark { --ground: oklch(0.145 0.02 264); --ink: oklch(0.93 0.01 255); --primary: oklch(0.7 0.17 254); --line: oklch(1 0 0 / 15%); }
+    body { margin: 0; background-color: var(--ground); color: var(--ink); font: 17px/28px system-ui, sans-serif; }
+  }
+  @layer parts {
+    .hint { color: color-mix(in oklab, var(--ink) 70%, var(--ground)); }
+    .button { display: inline-block; padding: 10px 18px; border-radius: 8px; background: var(--primary); color: oklch(1 0 0); text-decoration: none;
+      &:hover { background: black; } }
+    .panel { margin: 64px; padding: 64px; background: lab(92% -8 12); border: 1px solid var(--line);
+      .deep & { color: red; } }
+    .sign { width: 400px; height: 200px; background: color(display-p3 0.2 0.6 0.4); }
+  }
+  h1 { font-size: 56px; line-height: 1.1; font-weight: 650; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h1>Strom aus dem Watt</h1>
+    <p class="hint">Gezeitenkraft für Inseln und Häfen an der Nordsee.</p>
+    <a class="button" href="/angebot">Angebot anfragen</a>
+    <div class="sign"></div>
+  </div>
+</body>
+</html>

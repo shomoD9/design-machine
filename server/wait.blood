@@ -1,0 +1,144 @@
+// Delivers comments over held loopback requests for routes.blood. Edits and the reactor's deadlines wake the requests.
+namespace server
+
+pub struct CommentWait {
+    pub design: str
+    pub key: str
+    pub ticket: str
+    pub conn: http.ConnId
+    pub until: u64
+    pub batch_at: u64 = 0
+    pub dirty: bool = true
+    pub initial: bool = true
+    // The answer has comments in it, so the session has work to do.
+    pub heard: bool = false
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    who: str
+    at: u64
+    versions: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RemovedWait { ticket: str, until: u64 }
+
+priv fn receipt_path(root: str, id: str) -> str { "${design_dir(root, id)}/waited.json" }
+priv fn removed_path(root: str, id: str) -> str { "${design_dir(root, id)}/unlinked-waits.json" }
+
+priv fn removed_waits(root: str, id: str, now: u64) -> Vec<RemovedWait> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(removed_path(root, id), 1048576) else { return [] }
+    let saved = (try std.json.decode_bytes<Vec<RemovedWait>>(bytes.view_of())).ok() ?? []
+    saved.filter { item => item.until > now }
+}
+
+// A reconnect of the same wait keeps listening but must not bring back a link the person removed.
+pub fn remember_unlinked_waits(s: Server, id: str, link: str, now: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = removed_waits(s.root, id, now)
+    let before = saved.len()
+    for call in s.link_calls {
+        if call.design != id || call.link != link || !call.listening { continue }
+        for item in s.waits {
+            if item.conn == call.conn && !item.ticket.is_empty() { saved.push(RemovedWait { ticket: item.ticket.clone(), until: now + LINK_AGE }) }
+        }
+    }
+    if saved.len() != before { durable(removed_path(s.root, id), std.bytes.of_str(std.json.encode(saved)))? }
+}
+
+pub fn wait_was_unlinked(root: str, id: str, ticket: str, now: u64) -> bool needs { std.sys.Fs } {
+    if ticket.is_empty() { return false }
+    removed_waits(root, id, now).any { item => item.ticket == ticket }
+}
+
+priv fn receipts(root: str, id: str) -> Vec<Receipt> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(receipt_path(root, id), MAX_BODY) else { return [] }
+    (try std.json.decode_bytes<Vec<Receipt>>(bytes.view_of())).ok() ?? []
+}
+
+pub fn start_wait(mut s: Server, id: str, who: Session, conn: http.ConnId, time: Option<u64>, ticket: str) {
+    let key = if who.key.is_empty() { "terminal" } else { who.key.clone() }
+    s.waits.push(CommentWait { design: id.clone(), key, ticket: ticket.clone(), conn, until: if time is .Some(ms) { s.now + ms } else { 0 } })
+}
+
+pub fn changed_comments(mut s: Server, id: str) {
+    for item in mut s.waits { if item.design.is_empty() || item.design == id { item.dirty = true } }
+}
+
+priv struct CommentBatch { id: str, lines: Vec<str>, delivered: Vec<Receipt> }
+
+// Read and hash the person's side of the thread. The same cursor is used for design-specific and all-design waits.
+priv fn new_comments(mut s: Server, id: str, key: str, now: u64) -> CommentBatch
+needs { std.sys.Fs, Native } fails { Refused, std.json.Bad } {
+    open_design(mut s, id)?
+    let delivered = receipts(s.root, id)
+    let prior = delivered.find_index { saved => saved.who == key }
+    let seen = if prior is .Some(i) { delivered[i].versions.clone() } else { [] }
+    let pending = std.bytes.of_str(design_js("waiting", [id.clone()])?)
+    let list = std.json.Cursor.new(pending)
+    let lines: Vec<str> = []
+    while list.next_elem()? is .Some(found) {
+        let mark = session_digest("comment", raw(found.field("version")?)?)
+        if seen.contains(mark) { continue }
+        seen.push(mark)
+        lines.push("{\"design\":${quoted(id)},\"comment\":${raw(found.field("comment")?)?}}")
+    }
+    let kept = delivered.filter { saved => saved.who != key }
+    kept.push(Receipt { who: key.clone(), at: now, versions: move seen })
+    CommentBatch { id: id.clone(), lines: move lines, delivered: move kept }
+}
+
+// Only a comment edit, deletion or deadline requires a check after the first one.
+priv fn wait_reply(mut s: Server, mut item: CommentWait) -> Option<http.Response>
+needs { std.sys.Fs, std.sys.Clock, Native } fails { Refused, std.json.Bad, std.sys.IoError } {
+    let id = item.design
+    if !id.is_empty() && !s.designs.contains(id) { return .Some(error_reply(404, not_found(id).message)) }
+    if !item.dirty && (item.batch_at == 0 || item.batch_at > s.now) && (item.batch_at != 0 || item.until == 0 || item.until > s.now) { return .None }
+    let now = wall_ms()
+    let ids: Vec<str> = []
+    if !id.is_empty() { ids.push(id.clone()) }
+    else {
+        let designs = list_designs(mut s)?
+        for design in designs { if !design.broken && design.waiting > 0 { ids.push(design.id.clone()) } }
+        for brand in list_brands(mut s, designs)? { if !brand.broken && brand.waiting > 0 { ids.push(brand.id.clone()) } }
+    }
+    let batches: Vec<CommentBatch> = []
+    for design in ids {
+        let batch = new_comments(mut s, design, item.key, now)?
+        if !batch.lines.is_empty() { batches.push(move batch) }
+    }
+    let already_waiting = item.initial
+    item.initial = false
+    item.dirty = false
+    if batches.is_empty() {
+        item.batch_at = 0
+        if item.until != 0 && item.until <= s.now { return .Some(response(200, "[]")) }
+        return .None
+    }
+    // A comment that was waiting before this request does not need a collection window.
+    if !already_waiting {
+        if item.batch_at == 0 { item.batch_at = s.now + 700 }
+        if item.batch_at > s.now { return .None }
+    }
+    let lines: Vec<str> = []
+    for batch in batches {
+        durable(receipt_path(s.root, batch.id), std.bytes.of_str(std.json.encode(batch.delivered)))?
+        for line in batch.lines { lines.push(line.clone()) }
+    }
+    item.heard = true
+    .Some(response(200, "[${std.text.join(lines, ",")}]"))
+}
+
+pub fn waits_tick(mut s: Server, date: [u8]) needs { std.sys.Fs, std.sys.Clock, Native } {
+    let waiting = std.mem.take(mut s.waits)
+    for item in mut waiting {
+        let done = try { wait_reply(mut s, mut item)? } catch {
+            Refused { status, message } => .Some(error_reply(status, message))
+            _ => .Some(error_reply(500, "Could not read or keep the delivery of waiting comments. Check the state folder."))
+        }
+        if done is .Some(reply) {
+            end_links(mut s, item.conn, item.heard)
+            finish_drawing(mut s, item.conn, move reply, date)
+        } else { s.waits.push(item.clone()) }
+    }
+}

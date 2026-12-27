@@ -1,0 +1,160 @@
+// Headless checks for the Blood scene, ensure parser, and the C policies that host.m uses.
+// Blood's test runner drives the same draw function and pointer route as the real window.
+namespace app
+
+extern service Policy {
+    fn navigation(port: i32, scheme: [u8], host: [u8], destination_port: i32) -> i32 = "desma_navigation"
+    fn may_reveal(root: [u8], path: [u8]) -> bool = "desma_may_reveal"
+    fn page(address: [u8], mut page: [u8]) -> u64 = "desma_page"
+}
+
+// The page the app shows for an address, or "" when it ignores the address.
+fn page_for(address: str) -> str needs { Policy } {
+    let room = std.bytes.Bytes.new()
+    room.resize(128, 0)
+    room.truncate(Policy.page(std.bytes.of_str(address).view_of(), mut room.slice_mut(0, 128)))
+    room.to_str() ?? ""
+}
+
+test "the page surface fills the entire window" {
+    // Start with the default window size, then exercise minimum and larger rectangles.
+    let state = State { fd: -1 }
+    for (w, h) in [(1440.0f32, 900.0f32), (900.0f32, 600.0f32), (1920.0f32, 1080.0f32)] {
+        let scene = ui.Scene.open<Msg>(64, w, h)
+        let shell = ui.FakeShell {}
+        scene.prefer(.Instant)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+        let placements = scene.surfaces()
+        assert placements.len() == 1u64
+        let slot = placements[0]
+        assert slot.slot_id == PAGE_SLOT && slot.visible && !slot.overlay
+        assert slot.rect == ui.Rect { x: 0.0, y: 0.0, w, h }
+    }
+}
+
+test "the Blood failure view lays out text above the retry button and dispatches retry" {
+    let state = State { fd: -1, error: "The server did not answer." }
+    let scene = ui.Scene.open<Msg>(64, 900.0, 600.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    // The failed surface leaves the button and both text rows in Blood's own input scene.
+    assert scene.surfaces().is_empty()
+    let panel = ui.Id.root().child("window").child("failure")
+    let .Some(heading) = scene.rect_of(panel.child("heading")) else {
+        assert false
+        return
+    }
+    let .Some(detail) = scene.rect_of(panel.child("detail")) else {
+        assert false
+        return
+    }
+    let .Some(button) = scene.rect_of(panel.child("retry")) else {
+        assert false
+        return
+    }
+    assert heading.w > 0.0 && detail.h > 0.0 && button.w > 0.0 && button.h > 0.0
+    assert heading.y + heading.h <= detail.y && detail.y + detail.h <= button.y
+    assert button.y + button.h <= 600.0
+
+    // Record the dispatch at the effect boundary without starting desma.
+    let x = button.x + button.w * 0.5
+    let y = button.y + button.h * 0.5
+    scene.input_with(mut state, .Down { x, y }, draw, record_retry)
+    scene.input_with(mut state, .Up { x, y }, draw, record_retry)
+    assert state.error.is_empty()
+}
+
+priv fn record_retry(mut state: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Retry { state.error = "" }
+    cmds
+}
+
+test "ensure accepts one loopback JSON record with a cookie token" {
+    let (port, token) = parse_ensure("{\"url\":\"http://127.0.0.1:4187\",\"token\":\"test-token\",\"version\":\"0.1.0\"}\n")?
+    assert port == 4187 && token == "test-token"
+}
+
+test "ensure refuses garbage, wrong origins, missing fields and invalid cookie bytes" {
+    // Each failure leaves the app without a URL or a cookie to install.
+    for input in [
+        "not JSON"
+        "{\"url\":\"http://192.0.2.1:4187\",\"token\":\"tok\",\"version\":\"0.1.0\"}"
+        "{\"url\":\"https://127.0.0.1:4187\",\"token\":\"tok\",\"version\":\"0.1.0\"}"
+        "{\"url\":\"http://127.0.0.1:4187@elsewhere.test\",\"token\":\"tok\",\"version\":\"0.1.0\"}"
+        "{\"url\":\"http://127.0.0.1:65536\",\"token\":\"tok\",\"version\":\"0.1.0\"}"
+        "{\"url\":\"http://127.0.0.1:4187\",\"version\":\"0.1.0\"}"
+        "{\"url\":\"http://127.0.0.1:4187\",\"token\":7,\"version\":\"0.1.0\"}"
+        "{\"url\":\"http://127.0.0.1:4187\",\"token\":\"tok;bad\",\"version\":\"0.1.0\"}"
+        "{\"url\":\"http://127.0.0.1:4187\",\"token\":\"tok\"}"
+        "{\"url\":\"http://127.0.0.1:4187\",\"token\":\"test-token\",\"version\":\"0.1.0\"}\n\n"
+    ] {
+        let result = try parse_ensure(input)
+        assert result.is_err()
+    }
+}
+
+test "navigation admits the exact origin and sends HTTPS links to the browser" {
+    provide { Policy } {
+        let http = std.bytes.of_str("http")
+        let https = std.bytes.of_str("https")
+        let loopback = std.bytes.of_str("127.0.0.1")
+        let elsewhere = std.bytes.of_str("example.org")
+        // The native policy returns block (0), load (1), or open in the browser (2).
+        assert Policy.navigation(4187, http.view_of(), loopback.view_of(), 4187) == 1
+        assert Policy.navigation(4187, http.view_of(), loopback.view_of(), 4188) == 0
+        assert Policy.navigation(0, http.view_of(), loopback.view_of(), 4187) == 0
+        assert Policy.navigation(4187, http.view_of(), elsewhere.view_of(), 80) == 0
+        assert Policy.navigation(4187, https.view_of(), elsewhere.view_of(), 443) == 2
+        assert Policy.navigation(4187, std.bytes.of_str("file").view_of(), loopback.view_of(), 4187) == 0
+        // "Open Claude" is the one address of another app that passes, and only to Claude's own host.
+        assert Policy.navigation(4187, std.bytes.of_str("claude").view_of(), std.bytes.of_str("claude.ai").view_of(), 0) == 2
+        assert Policy.navigation(4187, std.bytes.of_str("claude").view_of(), elsewhere.view_of(), 0) == 0
+    }
+}
+
+test "an address opens a design or a brand and nothing else" {
+    provide { Policy } {
+        assert page_for("desma://edit?design=poster-d13b77") == "/edit?design=poster-d13b77"
+        assert page_for("desma://brand?id=brand-acme-1") == "/brand?id=brand-acme-1"
+        assert page_for("desma://edit?design=") == ""
+        assert page_for("desma://edit?design=a&x=1") == ""
+        assert page_for("desma://edit?design=../a") == ""
+        assert page_for("desma://edit?design=a\")+alert(1)//") == ""
+        assert page_for("desma://enter?code=1") == ""
+        assert page_for("https://edit?design=a") == ""
+    }
+}
+
+test "Finder accepts only existing directories within the resolved support folder" {
+    provide { std.sys.Host, Policy } {
+        // Use a private stand-in for Application Support with a sibling and two symlinks.
+        let temp = std.r#test.TempDir.with_prefix("desma-reveal")?
+        defer temp.close()?
+        let parent = temp.path()
+        let root = "$parent/support"
+        let design = "$root/design"
+        let sibling = "$parent/support-copy"
+        std.sys.Fs.make_dir_all(design)?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.Fs.symlink(design, "$root/inside")?
+        std.sys.Fs.symlink(sibling, "$root/outside")?
+        std.sys.write_text("$design/design.json", "{}")?
+
+        assert may_reveal(root, design)
+        assert may_reveal(root, "$root/inside")
+        assert may_reveal(root, "$design/../design")
+        assert !may_reveal(root, root)
+        assert !may_reveal(root, sibling)
+        assert !may_reveal(root, "$design/../../support-copy")
+        assert !may_reveal(root, "$root/outside")
+        assert !may_reveal(root, "$design/design.json")
+        assert !may_reveal(root, "$root/missing")
+        assert !may_reveal(root, "design")
+    }
+}
+
+priv fn may_reveal(root: str, path: str) -> bool needs { Policy } {
+    Policy.may_reveal(std.bytes.of_str(root).view_of(), std.bytes.of_str(path).view_of())
+}

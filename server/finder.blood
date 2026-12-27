@@ -1,0 +1,250 @@
+// Looks for pictures on behalf of the page. The server waits for nobody, so each search runs in a process of its own ("desma find"),
+// which main.blood starts in run_find. routes.blood begins one with start_search or start_keep and holds the connection,
+// process.blood calls finders_tick on every turn of its loop, designs.blood tells finder_disconnected who has left, and
+// process.blood ends what still runs with the server. The search itself is in photos.blood.
+//
+// The words are an argument of the process. The rest of the request reaches it on its input: the folder and the address of the
+// server that started it, so that it looks for no other, and the token, which the list of processes would show. It answers with
+// one line of JSON: a status, and then the answer or the reason why there is none.
+namespace server
+
+// How many searches run at once, and as many pictures of a list are fetched beside them.
+const MAX_FINDERS: u64 = 4
+// A process ends itself after COMMAND_MS. One that has been silent for this long will not answer any more.
+pub const FINDER_SILENT_MS: u64 = COMMAND_MS + 15000
+// The system takes no longer words as an argument than about a megabyte, and no archive takes this many.
+const MAX_WORDS: u64 = 2000
+// The lists whose pictures can still be kept.
+pub const KEPT_LISTS: u64 = 8
+// How often one turn of the loop reads from a process, so that a large answer does not hold up the windows.
+const FINDER_READS: u64 = 128
+
+// What the process is asked to do.
+@derive(std.Json)
+pub struct Errand {
+    // "search" stores pictures, "list" names them, and "keep" stores one that was listed.
+    pub job: str
+    pub root: str
+    pub server: Endpoint
+    pub count: u64 = 1
+    pub min: u64 = 1000
+    pub shape: str = ""
+    pub sheet: bool = false
+    pub pick: Option<Candidate> = .None
+}
+
+pub struct Finder {
+    pub child: std.sys.IoChild
+    pub conn: http.ConnId
+    pub job: str
+    // What a list was asked for. Its pictures are checked by the same measure when one is kept.
+    pub min: u64
+    pub shape: str
+    // What the process has yet to read, and what it has said.
+    pub errand: std.bytes.Bytes
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub heard: u64
+    // Nobody waits for it any more.
+    pub gone: bool = false
+}
+
+// Pictures that were listed, so that the page names one by its ID and never sends an address to download.
+pub struct PhotoList {
+    pub id: str
+    pub min: u64
+    pub shape: str
+    pub photos: Vec<Candidate>
+}
+
+// ---- The server's side
+
+priv fn launch_finder(mut s: Server, errand: Errand, words: Vec<str>, conn: http.ConnId) -> () needs { std.sys.Process, Native } fails { Refused } {
+    let keeps = errand.job == "keep"
+    let busy: u64 = 0
+    for item in s.finders { if !item.gone && (item.job == "keep") == keeps { busy += 1 } }
+    if busy >= MAX_FINDERS {
+        fail Refused { status: 429, message: if keeps { "$MAX_FINDERS pictures are on their way already. Wait for one of them." } else { "$MAX_FINDERS searches are running already. Wait for one of them." } }
+    }
+    let args: Vec<str> = ["find", "--"]
+    for text in words { args.push(text.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = try {
+        // Tests put a program of their own in its place, as they do for the one that draws.
+        let program = if s.find.is_empty() { executable()? } else { s.find.clone() }
+        std.sys.spawn_io(std.sys.Command { program, args, cwd: s.root.clone(), env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, options)?
+    } catch {
+        _ => fail Refused { status: 503, message: "The program that searches could not be started. Check that desma is still in its place." }
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(errand))
+    s.finders.push(Finder { child: move child, conn, job: errand.job.clone(), min: errand.min, shape: errand.shape.clone(), errand: move input, heard: s.now })
+}
+
+priv fn this_server(s: Server) -> Endpoint needs { Native } {
+    Endpoint { url: address(s.port), port: s.port, token: s.token.clone(), pid: Native.pid(), version: VERSION, build: s.build.clone() }
+}
+
+// Search the archives, with the rules and the messages of the photos tool.
+pub fn start_search(mut s: Server, value: std.json.Cursor, conn: http.ConnId) -> () needs { std.sys.Process, Native } fails { Refused } {
+    // A body without words is told so, whatever else it lacks.
+    let _ = needed_argument(value, "words")?
+    let list = yes_argument(value, "list")?
+    let search = if list { photo_search(value, MAX_LISTED, MAX_LISTED)? } else { photo_search(value, 6, MAX_PHOTOS)? }
+    if search.words.len() > MAX_WORDS { fail Refused { status: 400, message: "Give no more than $MAX_WORDS bytes of words." } }
+    let sheet = !list && yes_argument(value, "sheet")?
+    launch_finder(mut s, Errand { job: if list { "list" } else { "search" }, root: s.root.clone(), server: this_server(s), count: search.count,
+        min: search.min, shape: search.shape.clone(), sheet }, [search.words.clone()], conn)?
+}
+
+// Store one picture that a list has shown.
+pub fn start_keep(mut s: Server, id: str, conn: http.ConnId) -> () needs { std.sys.Process, Native } fails { Refused } {
+    for list in s.lists {
+        for i in 0..list.photos.len() {
+            if id != "${list.id}-$i" { continue }
+            let errand = Errand { job: "keep", root: s.root.clone(), server: this_server(s), min: list.min, shape: list.shape.clone(), pick: .Some(list.photos[i].clone()) }
+            launch_finder(mut s, errand, [], conn)?
+            return
+        }
+    }
+    fail Refused { status: 404, message: "Search again, then pick the picture." }
+}
+
+// Remember a list, and write it as the page gets it. The addresses of the files stay here.
+priv fn listed(mut s: Server, item: Finder, answer: std.json.Cursor) -> str needs { std.sys.Random } fails { Refused, std.json.Bad } {
+    let found = std.bytes.of_str(raw(answer.field("photos")?)?)
+    let list = PhotoList { id: random_hex(16)?, min: item.min, shape: item.shape.clone(), photos: std.json.decode_bytes<Vec<Candidate>>(found)? }
+    let photos: Vec<str> = []
+    for i in 0..list.photos.len() {
+        let photo = list.photos[i]
+        // The width and the height are 0 when the archive does not give the size. The ratio is 0 when it gives no proportions either.
+        let ratio = if photo.h > 0 { photo.w.to_f64() / photo.h.to_f64() } else { photo.ratio }
+        photos.push("{\"id\":\"${list.id}-$i\",\"thumb\":${quoted(photo.thumb)},\"w\":${photo.w},\"h\":${photo.h},\"ratio\":$ratio,${credit_fields(photo.title, photo.author, photo.licence, photo.licence_url, photo.page, photo.archive)}}")
+    }
+    let text = "{\"photos\":[${std.text.join(photos, ",")}],\"notes\":${raw(answer.field("notes")?)?},\"problem\":\"\"}"
+    s.lists.push(move list)
+    while s.lists.len() > KEPT_LISTS { let _ = s.lists.remove(0) catch { std.NotFound { .. } => break } }
+    text
+}
+
+// What the page gets. A process that broke off has left nothing, or a line that does not end.
+priv fn finder_reply(mut s: Server, item: Finder) -> http.Response needs { std.sys.Random } {
+    try {
+        let value = std.json.Cursor.new(item.output.view_of())
+        let status = value.field("status")?.as_u64()?
+        if status == 200 {
+            let answer = value.field("answer")?
+            return response(200, if item.job == "list" { listed(mut s, item, answer)? } else { raw(answer)? })
+        }
+        let why = value.field("error")?.as_str()?
+        if status >= 400 && status < 600 { return error_reply(status.to_u16(), why) }
+    } catch { _ => () }
+    error_reply(502, if item.job == "keep" { "The picture did not arrive, because desma broke off. Pick it again." } else { "The search broke off without an answer. Try it again." })
+}
+
+// Give the process its errand, and take what it has said. True when its answer is there or it has ended.
+priv fn finder_done(mut item: Finder, now: u64) -> bool needs { std.sys.Process } {
+    // Look for the end first. What the process said before it is still in the pipe then.
+    let ended = (item.child.try_wait() ?? .None).is_some()
+    if !ended && !item.errand.is_empty() {
+        while !item.errand.is_empty() {
+            let sent = item.child.write_some(item.errand.view_of()) ?? 0
+            if sent == 0 { break }
+            item.errand.consume(sent)
+        }
+        // The end of its input tells the process that it has everything.
+        if item.errand.is_empty() { item.child.close_stdin() }
+    }
+    // A sheet is larger than a pipe, so the process can only end while this side keeps reading.
+    for _ in 0..FINDER_READS {
+        if (item.child.read_stdout_within(mut item.output, 0) ?? 0) == 0 { break }
+        item.heard = now
+    }
+    // It has nothing to say here unless it fails, but a full pipe would stop it.
+    let ignored = std.bytes.Bytes.new()
+    for _ in 0..16u64 { if (item.child.read_stderr_within(mut ignored, 0) ?? 0) == 0 { break } }
+    let said = item.output.view_of()
+    ended || said.len > MAX_BODY || (said.len > 0 && said[said.len - 1] == '\n')
+}
+
+// One turn: pass on the answers that are there, and end every process that nobody waits for or that has gone silent.
+pub fn finders_tick(mut s: Server, date: [u8]) needs { std.sys.Process, std.sys.Random } {
+    let i: u64 = 0
+    while i < s.finders.len() {
+        let done = !s.finders[i].gone && finder_done(mut s.finders[i], s.now)
+        if !done && !s.finders[i].gone && s.now < s.finders[i].heard + FINDER_SILENT_MS {
+            i += 1
+            continue
+        }
+        let old = s.finders.remove(i) catch { std.NotFound { .. } => break }
+        if !old.gone {
+            let reply = if done { finder_reply(mut s, old) } else {
+                error_reply(504, if old.job == "keep" { "The picture did not arrive in time. Pick it again." } else { "The search did not end in time. Try it again." })
+            }
+            finish_drawing(mut s, old.conn, move reply, date)
+        }
+        let Finder { child, .. } = move old
+        // This ends the process with everything it started, and is no more than tidying up when it has ended by itself.
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+// Forget the search of a caller that has gone. The next turn ends its process.
+pub fn finder_disconnected(mut s: Server, conn: http.ConnId) {
+    for item in mut s.finders { if item.conn == conn { item.gone = true } }
+}
+
+// ---- The process
+
+// Carry out one errand and write it as the answer that the page will get.
+priv fn errand_answer(errand: Errand, words: str, until: u64) -> str
+needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    let search = PhotoSearch { words: words.clone(), count: errand.count, min: errand.min, shape: errand.shape.clone() }
+    if errand.pick is .Some(candidate) { return photo_json(keep_photo(errand.root, errand.server, candidate, search, until)?) }
+    if errand.job == "list" {
+        let (list, notes) = list_photos(errand.root, search, until)?
+        return "{\"photos\":${std.json.encode(list)},\"notes\":${std.json.encode(notes)}}"
+    }
+    let found = find_photos(errand.root, errand.server, search, until)?
+    let notes = found.notes.clone()
+    let sheet = ""
+    if errand.sheet {
+        try { sheet = ",\"sheet\":\"${std.enc.base64_str(draw_sheet(errand.server, found.photos, until)?, .Standard)}\"" } catch {
+            Refused { message, .. } => notes.push(message.split("\n")[0].clone())
+        }
+    }
+    "{\"photos\":[${std.text.join(found.photos.map { photo => photo_json(photo) }, ",")}],\"notes\":${std.json.encode(notes)},\"problem\":${quoted(found.problem)}$sheet}"
+}
+
+priv fn photo_json(photo: Photo) -> str {
+    "{\"src\":${quoted(photo.src)},\"w\":${photo.w},\"h\":${photo.h},${credit_fields(photo.title, photo.author, photo.licence, photo.licence_url, photo.page, photo.archive)}}"
+}
+
+// The line for the server. A refusal is the sentence that desma photos would print.
+pub fn find_line(input: [u8], words: Vec<str>, until: u64) -> str needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
+    let refused = (500u16, "")
+    let answer = try { errand_answer(std.json.decode_bytes<Errand>(input)?, std.text.join(words, " "), until)? } catch {
+        Refused { status, message } => {
+            refused = (status, message.split("\n")[0].clone())
+            ""
+        }
+        std.sys.IoError { kind, .. } => {
+            refused = (500, io_message(kind))
+            ""
+        }
+        std.json.Bad { .. } => {
+            refused = (500, NOT_JSON)
+            ""
+        }
+    }
+    if answer.is_empty() { "{\"status\":${refused.0},\"error\":${quoted(refused.1)}}" } else { "{\"status\":200,\"answer\":$answer}" }
+}
+
+// "desma find", which only the server starts. It needs no state folder of its own and never looks for a server.
+pub fn run_find(words: Vec<str>) -> u8 needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let until = mono_ms() + COMMAND_MS
+    let input = std.bytes.Bytes.new()
+    while input.len() <= MAX_BODY && std.sys.Stdio.read_in(mut input)? > 0 {}
+    print_line(find_line(input.view_of(), words, until))?
+    0
+}

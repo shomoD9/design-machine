@@ -1,0 +1,685 @@
+// "desma mcp" lets an app that speaks the Model Context Protocol work on designs.
+// main.blood starts it. It reads one JSON-RPC message per line from its input and answers each on its output. The tools do
+// what the commands of the same name do, through the functions in cli.blood and photos.blood.
+//
+// Nothing else may be printed to the output, because the app would read it as a message.
+namespace server
+
+const INSTRUCTIONS: str = "Desma is an editor for posters, covers, slides and pictures. You and a person work on the same designs, and they see each change as it lands. guide lists the operations that apply takes, every kind of element with its controls, and how to write new ones."
+
+const COMMENTS_PROMPT: str = "Read the open comments on the design in Desma with list_comments, make each change, and reply to each one with what you did, with done set to true."
+
+// A way of working that a person asks for by name. Nothing here says how to work otherwise: the instructions and the tools only
+// say what each thing does. The plugin's "ideas" command says the same about the desma command.
+const IDEAS_PROMPT: str = """
+I want to choose from rough ideas before anything is finished. What to design: {brief}
+
+If that is empty, use the design we were already talking about, or ask me what I want.
+
+1. Call guide if you have not called it in this conversation.
+2. Make several rough ideas, or as many as I asked for, each on a page of its own in one design. Use new_design and apply. Make them differ in what they show and say. One layout in several colours is one idea.
+3. Stop while they are rough. Call picture with the page "all", so that one picture shows them all, show it to me, and give each idea a number and a short name.
+4. Let me choose. Finish what I pick, in as many versions as I ask for.
+
+This is for this request. Afterwards, work however I ask.
+"""
+
+// The plugin's "brand" command says the same about the desma command.
+const BRAND_PROMPT: str = """
+I want a whole brand made. What it is for: {brief}
+
+If that is empty, use what we were already talking about, or ask me what the brand is for.
+
+1. Call guide if you have not called it in this conversation.
+2. Open the brand I pasted, or make one with new_design: with the site when I gave a website, and with brand set to true otherwise. Give me its name. Its page fills in while you work.
+3. Fill its sections with apply: logo, colours with a value for light and one for dark, type styles, an About note, a Tagline note, notes on voice, and pictures. Give colours and type styles a role, such as background, text, primary or heading, so that the pages under "In use" and the exported files know which is which.
+4. Draw the logo as elements or as an SVG, so that it stays sharp and can be changed.
+5. Look at the brand in use before you hand it over, and tell me what you made and what is still open.
+
+Leave out what I say I do not want. This is for this request. Afterwards, work however I ask.
+"""
+
+const PROMPTS: str = """
+[{"name":"comments","title":"Resolve my comments","description":"Resolve the open comments on a design.",
+"arguments":[{"name":"design","description":"The design reference.","required":false}]},
+{"name":"brand","title":"Make a brand","description":"A whole brand from a sentence or a website.",
+"arguments":[{"name":"brief","description":"What the brand is for, or its website.","required":false}]},
+{"name":"ideas","title":"Rough ideas first","description":"Several rough ideas for a design, to choose from before any is finished.",
+"arguments":[{"name":"brief","description":"What to design.","required":false}]}]
+"""
+
+const LATEST: str = "2025-11-25"
+
+// The line breaks are taken out before this is sent.
+const TOOLS: str = """
+[{"name":"guide","description":"How designs are made: the operations, every kind of element with its controls, and how to write your own.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},
+{"name":"list_designs","description":"The person's designs, newest first, and which are open now.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},
+{"name":"new_design","description":"Makes an empty design, 1080 by 1350 unless you say otherwise, or a brand: an empty one, or one read from a website.",
+"inputSchema":{"type":"object","properties":{"name":{"type":"string"},
+"width":{"type":"integer","minimum":1,"description":"In pixels."},"height":{"type":"integer","minimum":1,"description":"In pixels."},
+"brand":{"type":"boolean","description":"Makes a brand."},"site":{"type":"string","description":"Makes a brand from the website at this address."},
+"local":{"type":"boolean","description":"Allows a site on this Mac or its network."}},"required":["name"]}},
+{"name":"show_design","description":"A design or brand as JSON.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design or brand."},
+"page":{"type":"string","description":"The ID or name of a page, to see only that one."},
+"check":{"type":"boolean","description":"Lists instead what is not in its brand, and text with little contrast."}},"required":["design"]}},
+{"name":"apply","description":"Changes a design or brand. One call is one step in the person's history, so give it a label they will understand.",
+"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design or brand."},
+"operations":{"type":"array","items":{"type":"object"},"description":"The operations that guide explains, carried out in order."},
+"page":{"type":"string","description":"The ID or name of the page for operations that name none. The first page otherwise."},
+"label":{"type":"string","description":"What this step does, in a few words."}},"required":["design","operations"]}},
+{"name":"picture","description":"The page as it looks now, with the size of every text and what went wrong. No window is needed.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design."},
+"page":{"type":"string","description":"The ID or name of a page, or all for every page on one sheet."},"width":{"type":"integer","minimum":1,"description":"In pixels. 1200 otherwise."},
+"crop":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"Only this part of the page: x, y, width and height in page pixels."}},"required":["design","page"]}},
+{"name":"export","description":"Writes a design to a file on this Mac. The ending decides the kind: .png, .jpg, .pdf or .zip. With install, puts a brand into a codebase.",
+"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design."},
+"path":{"type":"string","description":"The whole path of the file, or of the folder of the codebase."},"page":{"type":"string","description":"The ID or name of a page. A PDF or a zip has all of them otherwise."},
+"scale":{"type":"number","description":"1 otherwise."},"clear":{"type":"boolean","description":"Leaves the background out, in a PNG or a zip."},
+"install":{"type":"boolean","description":"Writes the brand's files, a skill and a few lines in AGENTS.md, and replaces only its own."},"dry_run":{"type":"boolean","description":"Only says what install would do."}},"required":["design","path"]}},
+{"name":"undo","description":"Takes back the last step when you made it. When someone else did, it says who and changes nothing.",
+"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design or brand."},
+"any":{"type":"boolean","description":"Takes the step back whoever made it."}},"required":["design"]}},
+{"name":"manage","description":"Renames, copies or removes a design, brand or template. restore brings back a removed one by its ID. copy gives back the new ID.",
+"inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["rename","copy","remove","restore"]},
+"design":{"type":"string","description":"The reference, ID or name of a design, brand or template."},"name":{"type":"string","description":"The new name, for rename and copy."}},"required":["action","design"]}},
+{"name":"list_comments","description":"What the person asked for, and where on the page. With a design, every comment they had the last word in. Otherwise those they sent.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The design reference, ID or name. All of them otherwise."},
+"all":{"type":"boolean","description":"Also those that are answered or done."},
+"wait":{"type":"integer","minimum":0,"maximum":50,"description":"Seconds to wait for new comments. A wait only returns waiting comments. 0 otherwise."}}}},
+{"name":"upload","description":"Stores a file from this Mac or a picture from HTTPS. Returns the src and, for a picture, its size.",
+"annotations":{"readOnlyHint":false,"openWorldHint":true},"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of the design using the upload."},
+"path":{"type":"string","description":"The whole path of a file on this Mac."},"address":{"type":"string","description":"The HTTPS address of a picture."},
+"title":{"type":"string"},"author":{"type":"string"},"licence":{"type":"string"},"page":{"type":"string","description":"The page where you found the picture."}},"oneOf":[{"required":["path"]},{"required":["address"]}]}},
+{"name":"cut_out","description":"Takes the background out of a stored picture (src) or a file (path), on this Mac. Gives the src of the result and shows it on grey.",
+"inputSchema":{"type":"object","properties":{"src":{"type":"string"},"path":{"type":"string"},"at":{"type":"array","items":{"type":"number"},"description":"x,y from 0 to 1: keeps the subject there. Otherwise all are kept."}}}},
+{"name":"reply","description":"Answers a comment.",
+"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design or brand."},
+"comment":{"type":"string","description":"The ID of the comment."},"text":{"type":"string"},
+"done":{"type":"boolean","description":"Also marks the comment as done."}},"required":["design","comment","text"]}},
+{"name":"comment","description":"Leaves a comment on a page.",
+"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design or brand."},
+"page":{"type":"string","description":"The ID or name of a page."},"text":{"type":"string"},
+"at":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"The point it is about: x and y in page pixels."}},"required":["design","page","text"]}},
+{"name":"list_brands","description":"The person's brands.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},
+{"name":"use_brand","description":"Makes a design follow a brand. Give \\\"none\\\" to stop.",
+"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design."},
+"brand":{"type":"string","description":"The ID or name of a brand, or none."}},"required":["design","brand"]}},
+{"name":"templates","description":"Pages the person kept to start from. \\"list\\" shows them. \\"keep\\" makes one from a page of a design. \\"use\\" adds one to a design as its last page, and gives back the ID of that page. \\"new\\" makes a design from one.",
+"inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","keep","use","new"]},
+"template":{"type":"string","description":"The ID or name of a template, for use and new. show_design shows what is on it."},
+"design":{"type":"string","description":"The reference, ID or name of a design, for keep and use."},
+"page":{"type":"string","description":"The ID or name of the page to keep. The first page otherwise."},
+"name":{"type":"string","description":"What to call the new design, or the template. A template is called after its design otherwise."}},"required":["action"]}},
+{"name":"photos","description":"Finds openly licensed pictures in Wikimedia Commons, Openverse, The Met, the Cleveland Museum of Art, Wellcome Collection and NASA, and stores them. Gives a line for each, with the src for an image element, and a sheet of them in the same order.",
+"annotations":{"readOnlyHint":false,"openWorldHint":true},"inputSchema":{"type":"object","properties":{"words":{"type":"string","description":"What to look for."},
+"count":{"type":"integer","minimum":1,"maximum":12,"description":"6 otherwise."},
+"min":{"type":"integer","minimum":1,"description":"The least number of pixels on the shorter side. 1000 otherwise."},
+"shape":{"type":"string","enum":["wide","tall","square"],"description":"Any shape otherwise."}},"required":["words"]}},
+{"name":"credits","description":"Title, author, licence and source of each picture with a credit that a design uses, a line each.",
+"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"design":{"type":"string","description":"The reference, ID or name of a design or brand."}},"required":["design"]}}]
+"""
+
+priv const TOOL_NAMES: [str; 19] = ["guide", "list_designs", "new_design", "show_design", "apply", "picture", "export", "undo", "manage", "list_comments",
+    "reply", "comment", "list_brands", "use_brand", "templates", "photos", "credits", "upload", "cut_out"]
+
+// A tool the app wants to use, with its arguments as JSON.
+@derive(std.Json)
+pub struct ToolCall {
+    pub id: str
+    pub tool: str
+    pub input: str
+    pub progress: str = ""
+}
+
+// What a message leads to: an answer that is ready, a tool to use first, or neither for a notification.
+pub struct McpStep {
+    pub answer: str = ""
+    pub call: Option<ToolCall> = .None
+    pub cancel: str = ""
+    pub client: Option<ClientRegistration> = .None
+}
+
+priv fn result_line(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+priv fn error_answer(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(message)}}}"
+}
+
+// A link always shows a name, also for an app that gives none.
+priv fn link_name(agent: str) -> str { if agent.is_empty() { "An agent" } else { agent.clone() } }
+
+// The name that the person sees beside this app's work. Claude's own apps are all just Claude. Chats of its app that work on
+// the Mac come as "local-agent-mode-" with the name of the extension.
+pub fn client_name(name: str, title: str) -> str {
+    if name == "claude-ai" || name == "claude-code" || title == "claude-ai" || title == "claude-code" || name.starts_with("local-agent-mode") { return "Claude" }
+    let plain = ""
+    for c in (if title.trim().is_empty() { name } else { title }).chars() {
+        let text = ""
+        std.text.push_char(mut text, c)
+        // Anything a name may not contain, such as a line break, becomes a space.
+        plain.push(if agent_name("a$text") { text } else { " " })
+    }
+    cut(plain.trim(), 40).trim()
+}
+
+priv fn read_message(mut agent: str, message: std.json.Cursor) -> McpStep fails { std.json.Bad } {
+    let id = if message.opt_field("id")? is .Some(found) { raw(found)? } else { "" }
+    let method = message.opt_str("method")? ?? ""
+    if method.is_empty() {
+        // An answer to a request. This server makes none, so there is nothing to do with it.
+        if message.opt_field("result")?.is_some() || message.opt_field("error")?.is_some() { return McpStep {} }
+        return McpStep { answer: error_answer(if id.is_empty() { "null" } else { id }, -32600, "Send a JSON-RPC request.") }
+    }
+    // Cancellation is the only notification that changes a running call.
+    if id.is_empty() {
+        if method == "notifications/cancelled" && message.opt_field("params")? is .Some(params) && params.opt_field("requestId")? is .Some(request_id) {
+            return McpStep { cancel: raw(request_id)? }
+        }
+        return McpStep {}
+    }
+    match method {
+        "initialize" => {
+            let version = LATEST
+            let registration = ClientRegistration { name: "", version: "", at: 0 }
+            if message.opt_field("params")? is .Some(params) {
+                let asked = params.str_or("protocolVersion", "")?
+                if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" { version = asked }
+                if params.opt_field("clientInfo")? is .Some(client) {
+                    let name = client.str_or("name", "")?
+                    agent = client_name(name, client.str_or("title", "")?)
+                    if !name.trim().is_empty() {
+                        registration = ClientRegistration { name: cut(name, 100), version: cut(client.str_or("version", "")?, 100), at: 0 }
+                    }
+                }
+            }
+            let server = "{\"name\":\"desma\",\"title\":\"Desma\",\"version\":\"$VERSION\"}"
+            McpStep { client: .Some(registration), answer: result_line(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{},\"prompts\":{}},\"serverInfo\":$server,\"instructions\":${quoted(INSTRUCTIONS)}}") }
+        }
+        "ping" => McpStep { answer: result_line(id, "{}") }
+        "tools/list" => McpStep { answer: result_line(id, "{\"tools\":${TOOLS.replace("\n", "")}}") }
+        "prompts/list" => McpStep { answer: result_line(id, "{\"prompts\":${PROMPTS.replace("\n", "")}}") }
+        "prompts/get" => {
+            let params = message.opt_field("params")? ?? return McpStep { answer: error_answer(id, -32602, "Name the prompt to use.") }
+            let name = params.str_or("name", "")?
+            let (title, argument) = match name {
+                "comments" => ("Resolve my comments", "design")
+                "ideas" => ("Rough ideas first", "brief")
+                "brand" => ("Make a brand", "brief")
+                _ => return McpStep { answer: error_answer(id, -32602, "There is no prompt by that name.") }
+            }
+            let given = if params.opt_field("arguments")? is .Some(args) { args.str_or(argument, "")?.trim().clone() } else { "" }
+            let text = if name == "ideas" { IDEAS_PROMPT.trim().replace("{brief}", given) }
+                else if name == "brand" { BRAND_PROMPT.trim().replace("{brief}", given) }
+                else if given.is_empty() { COMMENTS_PROMPT } else { "$COMMENTS_PROMPT The design is $given." }
+            McpStep { answer: result_line(id, "{\"description\":${quoted(title)},\"messages\":[{\"role\":\"user\",\"content\":${text_item(text)}}]}") }
+        }
+        "tools/call" => {
+            let params = message.opt_field("params")? ?? return McpStep { answer: error_answer(id, -32602, "Name the tool to call.") }
+            let tool = params.str_or("name", "")?
+            if !(TOOL_NAMES.any { known => known == tool }) { return McpStep { answer: error_answer(id, -32602, "There is no tool called $tool.") } }
+            let input = if params.opt_field("arguments")? is .Some(given) && given.kind()? == .Object { raw(given)? } else { "{}" }
+            let progress = if params.opt_field("_meta")? is .Some(meta) && meta.opt_field("progressToken")? is .Some(token) { raw(token)? } else { "" }
+            McpStep { call: .Some(ToolCall { id, tool, input, progress }) }
+        }
+        _ => McpStep { answer: error_answer(id, -32601, "There is no method called $method.") }
+    }
+}
+
+// Read a whole line. Several messages can come as one array, which the version of 2025-03-26 asks servers to accept.
+pub fn mcp_steps(mut agent: str, line: [u8]) -> (Vec<McpStep>, bool) {
+    let broken = McpStep { answer: error_answer("null", -32700, "Send one JSON message on each line.") }
+    let text = std.text.from_utf8_slice(line) ?? return ([broken], false)
+    let trimmed = text.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let value = std.json.Cursor.new(bytes)
+    // The reader stops at the end of the first value, so compare the lengths to notice anything after it.
+    if (raw(value) ?? "").len() != trimmed.len() { return ([broken], false) }
+    let wrong = McpStep { answer: error_answer("null", -32600, "Send a JSON-RPC request.") }
+    let steps: Vec<McpStep> = []
+    if trimmed.starts_with("[") {
+        while (value.next_elem() ?? .None) is .Some(message) { steps.push(read_message(mut agent, message) ?? wrong.clone()) }
+        if !steps.is_empty() { return (steps, true) }
+    }
+    ([read_message(mut agent, value) ?? wrong], false)
+}
+
+// Whether an argument that is true or false is true. Reading a wrong kind of value comes later, with the call.
+priv fn flagged(data: [u8], name: str) -> bool { std.json.Cursor.new(data).bool_or(name, false) ?? false }
+
+// The arguments of a tool. Each message names the argument, so that the agent can correct its call.
+priv fn text_argument(input: std.json.Cursor, name: str) -> str fails { Refused } {
+    let .Ok(found) = try input.opt_str(name) else { fail Refused { status: 400, message: "Give $name as text." } }
+    found ?? ""
+}
+
+priv fn needed_argument(input: std.json.Cursor, name: str) -> str fails { Refused } {
+    let text = text_argument(input, name)?
+    if text.is_empty() { fail Refused { status: 400, message: "Give $name as text." } }
+    text
+}
+
+priv fn number_argument(input: std.json.Cursor, name: str, usual: u64) -> u64 fails { Refused } {
+    let .Ok(found) = try input.opt_u64(name) else { fail Refused { status: 400, message: "Give $name as a whole number of pixels." } }
+    let number = found ?? usual
+    if number == 0 || number > 9007199254740991 { fail Refused { status: 400, message: "Give $name as a whole number of pixels." } }
+    number
+}
+
+priv fn yes_argument(input: std.json.Cursor, name: str) -> bool fails { Refused } {
+    let .Ok(found) = try input.opt_bool(name) else { fail Refused { status: 400, message: "Give $name as true or false." } }
+    found ?? false
+}
+
+// Some apps send a list as text that holds JSON. The apply command reads the same text, so accept it here too.
+priv fn operations_argument(input: std.json.Cursor) -> str fails { Refused, std.json.Bad } {
+    if input.opt_field("operations")? is .Some(list) {
+        let kind = list.kind()?
+        if kind == .Array { return raw(list)? }
+        if kind == .Str { return operations(list.as_str()?)? }
+    }
+    fail Refused { status: 400, message: "Give operations as an array of objects." }
+}
+
+priv fn text_item(text: str) -> str { "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+
+// The four things "desma template" and "desma new --template" do, as one tool.
+priv fn use_templates(endpoint: Endpoint, agent: str, input: std.json.Cursor) -> str needs { http.Client } fails { Refused, std.json.Bad } {
+    match needed_argument(input, "action")? {
+        // Whole pages would fill the agent's context, so the list has only what tells templates apart.
+        "list" => text_item(std.json.encode(template_items(endpoint)?))
+        "keep" => text_item(keep_template(endpoint, needed_argument(input, "design")?, text_argument(input, "page")?, text_argument(input, "name")?)?)
+        "use" => {
+            let (page, missing) = add_template(endpoint, needed_argument(input, "template")?, needed_argument(input, "design")?, agent)?
+            if missing.is_empty() { text_item(page) } else { "${text_item(page)},${text_item(left_out(missing))}" }
+        }
+        "new" => text_item(design_from_template(endpoint, needed_argument(input, "name")?, needed_argument(input, "template")?)?)
+        _ => fail Refused { status: 400, message: "Give action as list, keep, use or new." }
+    }
+}
+
+// A list of numbers such as a crop, written the way the commands take it. Nothing was given when it is empty.
+priv fn points_argument(input: std.json.Cursor, name: str, count: u64) -> str fails { Refused, std.json.Bad } {
+    let .Some(list) = input.opt_field(name)? else { return "" }
+    if list.kind()? == .Null { return "" }
+    let text = if list.kind()? == .Array { raw(list)?.replace("[", "").replace("]", "") } else { text_argument(input, name)? }
+    if numbers(text, count).is_none() { fail Refused { status: 400, message: "Give $name as $count numbers." } }
+    text
+}
+
+// "desma rename", "desma copy", "desma remove" and "desma restore", as one tool.
+priv fn manage(endpoint: Endpoint, agent: str, input: std.json.Cursor) -> str needs { http.Client } fails { Refused, std.json.Bad } {
+    let action = needed_argument(input, "action")?
+    let design = needed_argument(input, "design")?
+    match action {
+        "rename" => {
+            rename_to(endpoint, design, needed_argument(input, "name")?, agent)?
+            text_item("Renamed.")
+        }
+        "copy" => text_item(copy_of(endpoint, design, text_argument(input, "name")?)?)
+        "remove" => text_item("Removed. Its ID is ${remove_it(endpoint, design)?}.")
+        "restore" => {
+            restore_it(endpoint, design)?
+            text_item("Restored.")
+        }
+        _ => fail Refused { status: 400, message: "Give action as rename, copy, remove or restore." }
+    }
+}
+
+// Use one tool, and give back the content of its result.
+priv fn use_tool(root: str, who: Session, call: ToolCall, drawing: Option<McpDrawing>) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client, Web, std.tasks.Tasks, Native }
+fails { Refused, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if drawing is .Some(job) {
+        let made = drawing_of(job.endpoint, "/api/draw-plan/${job.ticket}", "")?
+        if job.path.is_empty() {
+            return "{\"type\":\"image\",\"data\":\"${std.enc.base64_str(made.data.view_of(), .Standard)}\",\"mimeType\":\"image/png\"},${text_item(std.text.join(made.facts, "\n"))}"
+        }
+        write_file(job.path, made.data.view_of())?
+        return text_item(std.text.join(made.facts, "\n"))
+    }
+    // The server quits when nobody has needed it for a while, so look for it before every call.
+    Native.reap()
+    let started = mono_ms()
+    let endpoint = working_server(root)?
+    endpoint.session = who.clone()
+    let agent = who.agent
+    let bytes = std.bytes.of_str(call.input)
+    let input = std.json.Cursor.new(bytes)
+    // Two tools do another job when one of their arguments says so.
+    let site = if call.tool == "new_design" { text_argument(input, "site")? } else { "" }
+    let brand = call.tool == "new_design" && yes_argument(input, "brand")?
+    let check = call.tool == "show_design" && yes_argument(input, "check")?
+    match call.tool {
+        "guide" => text_item(guide_text(endpoint)?)
+        "list_designs" => text_item(designs_json(endpoint)?)
+        "new_design" if !site.is_empty() => {
+            let (id, lines) = brand_of_site(endpoint, needed_argument(input, "name")?, site, yes_argument(input, "local")?)?
+            "${text_item(id)},${text_item(std.text.join(lines, "\n"))}"
+        }
+        "new_design" if brand => {
+            let made = checked(endpoint, .Post, "/api/brands", "{\"name\":${quoted(needed_argument(input, "name")?)}}")?
+            text_item(std.json.Cursor.new(made.body).field("id")?.as_str()?)
+        }
+        "show_design" if check => {
+            let made = check_design(endpoint, needed_argument(input, "design")?, "")?
+            text_item(std.text.join([made.text.clone(), std.text.join(made.notes, "\n")], "\n").trim())
+        }
+        // Without install an export is a drawing, which prepare_drawing has planned.
+        "export" => {
+            let folder = needed_argument(input, "path")?
+            if !folder.starts_with("/") { fail Refused { status: 400, message: "Give path as the whole path of a codebase on this Mac." } }
+            let (lines, notes) = install_brand(endpoint, needed_argument(input, "design")?, folder, yes_argument(input, "dry_run")?)?
+            for note in notes { lines.push(note.clone()) }
+            text_item(std.text.join(lines, "\n"))
+        }
+        "new_design" => text_item(make_design(endpoint, needed_argument(input, "name")?, number_argument(input, "width", 1080)?, number_argument(input, "height", 1350)?)?)
+        "show_design" => text_item(design_json(endpoint, needed_argument(input, "design")?, text_argument(input, "page")?)?)
+        "apply" => text_item(apply_operations(endpoint, needed_argument(input, "design")?, text_argument(input, "page")?,
+            text_argument(input, "label")?, agent, operations_argument(input)?)?)
+        "undo" => text_item(step_design(endpoint, needed_argument(input, "design")?, true, yes_argument(input, "any")?, agent)?)
+        "manage" => manage(endpoint, agent, input)?
+        "comment" => text_item(leave_comment(endpoint, needed_argument(input, "design")?, needed_argument(input, "page")?, needed_argument(input, "text")?, points_argument(input, "at", 2)?, agent)?)
+        "list_comments" => {
+            let design = text_argument(input, "design")?
+            let seconds = wait_seconds(input)?
+            if seconds == 0 {
+                let lines = comment_lines(endpoint, design, yes_argument(input, "all")?)?
+                return text_item(if lines.is_empty() { "No comments." } else { std.text.join(lines, "\n") })
+            }
+            let id = if design.is_empty() { "" } else { found_id(endpoint, design)? }
+            let lines = wait_lines(root, endpoint, id, .Some(seconds * 1000))?
+            text_item(if lines.is_empty() { "No comments came. You can repeat the call." } else { std.text.join(lines, "\n") })
+        }
+        "reply" => {
+            let done = yes_argument(input, "done")?
+            answer_comment(endpoint, needed_argument(input, "design")?, needed_argument(input, "comment")?, needed_argument(input, "text")?, done, agent)?
+            text_item(if done { "Answered, and marked as done." } else { "Answered." })
+        }
+        "list_brands" => text_item(brands_json(endpoint)?)
+        "templates" => use_templates(endpoint, agent, input)?
+        "photos" => photo_tool(root, endpoint, input, started + COMMAND_MS)?
+        "upload" => {
+            let file = text_argument(input, "path")?
+            if !file.is_empty() && !file.starts_with("/") { fail Refused { status: 400, message: "Give path as a whole path on this Mac." } }
+            let address = text_argument(input, "address")?
+            if file.is_empty() == address.is_empty() { fail Refused { status: 400, message: "Give either a path or an HTTPS address." } }
+            let design = text_argument(input, "design")?
+            let ticket = if design.is_empty() { "" } else { random_hex(16)? }
+            let route = if ticket.is_empty() { "" } else { "/api/designs/${found_id(endpoint, design)?}/touch" }
+            if !route.is_empty() { let _ = checked(endpoint, .Post, route, "{\"upload\":\"$ticket\"}")? }
+            defer { if !route.is_empty() { let _ = try checked(endpoint, .Post, route, "{\"upload\":\"$ticket\",\"done\":true}", 300) } }
+            text_item(upload_one(root, endpoint, file, address, text_argument(input, "title")?,
+                text_argument(input, "author")?, text_argument(input, "licence")?, text_argument(input, "page")?)?)
+        }
+        "cut_out" => cut_tool(endpoint, input)?
+        "credits" => text_item(credits_text(root, endpoint, needed_argument(input, "design")?)?)
+        _ => {
+            let brand = needed_argument(input, "brand")?
+            follow_brand(endpoint, needed_argument(input, "design")?, brand, agent)?
+            text_item(if brand == "none" { "The design follows no brand now." } else { "The design follows the brand now." })
+        }
+    }
+}
+
+// A refusal is a result too. The agent reads the message a person would see in Terminal, and can try again.
+priv fn answer_call(root: str, who: Session, call: ToolCall, drawing: Option<McpDrawing> = .None) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client, Web, std.tasks.Tasks, Native } {
+    let refused = ""
+    let content = try { use_tool(root, who, call, drawing)? } catch {
+        Refused { message, .. } => {
+            refused = message.split("\n")[0].clone()
+            ""
+        }
+        std.sys.IoError { kind, .. } => {
+            refused = io_message(kind)
+            ""
+        }
+        std.json.Bad { .. } => {
+            refused = NOT_JSON
+            ""
+        }
+        std.Malformed { .. } => {
+            refused = NOT_TEXT
+            ""
+        }
+    }
+    result_line(call.id, "{\"content\":[${if refused.is_empty() { content } else { text_item(refused) }}],\"isError\":${!refused.is_empty()}}")
+}
+
+// Desktop calls hold a connection for at most fifty seconds.
+priv fn wait_seconds(input: std.json.Cursor) -> u64 fails { Refused } {
+    let .Ok(seconds) = try input.u64_or("wait", 0) else { fail Refused { status: 400, message: "Give wait as a whole number from 0 to 50." } }
+    if seconds > 50 { fail Refused { status: 400, message: "Give wait as a whole number from 0 to 50." } }
+    seconds
+}
+
+priv fn tool_error(id: str, message: str) -> str {
+    result_line(id, "{\"content\":[${text_item(message)}],\"isError\":true}")
+}
+
+// Clean up a stopped server's link files under its lock. This never starts a replacement on EOF.
+priv fn close_mcp(root: str, who: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+    if marker(root) is .Some(current) {
+        current.session = who.clone()
+        if (try checked(current, .Post, "/api/session/end", "", 300)) is .Ok(_) { return }
+    }
+    let lock: Option<std.os.Fd> = try open_server_lock(root)
+    let .Some(fd) = move lock else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { return }
+    let state = Server { root: root.clone(), web: "", port: 0, token: "" }
+    defer dispose(move state)
+    let _saved: Option<()> = try end_session(mut state, who)
+}
+
+@derive(std.Json)
+priv struct McpDrawing { endpoint: Endpoint, ticket: str, path: str }
+
+priv fn prepare_drawing(root: str, who: Session, call: ToolCall) -> McpDrawing
+needs { std.sys.Fs, std.sys.Clock, http.Client, Native } fails { Refused, std.sys.IoError, std.json.Bad, std.Malformed } {
+    // Capture the drawing on the input loop. A later edit can go ahead while the renderer draws this snapshot.
+    let endpoint = working_server(root)?
+    endpoint.session = who.clone()
+    let bytes = std.bytes.of_str(call.input)
+    let input = std.json.Cursor.new(bytes)
+    let design = needed_argument(input, "design")?
+    let path = ""
+    let (id, request) = if call.tool == "picture" {
+        picture_request(endpoint, design, needed_argument(input, "page")?, number_argument(input, "width", 1200)?, points_argument(input, "crop", 4)?)?
+    } else {
+        path = needed_argument(input, "path")?
+        let kind = file_kind(path)
+        if !path.starts_with("/") || kind.is_empty() { fail Refused { status: 400, message: "Give path as a whole path that ends in .png, .jpg, .pdf or .zip." } }
+        let .Ok(scale) = try input.f64_or("scale", 1.0) else { fail Refused { status: 400, message: "Give scale as a number." } }
+        export_request(endpoint, design, kind, text_argument(input, "page")?, scale, yes_argument(input, "clear")?)?
+    }
+    let plan = checked(endpoint, .Post, "/api/designs/$id/draw-plan", request)?
+    McpDrawing { endpoint: move endpoint, ticket: std.json.Cursor.new(plan.body).field("ticket")?.as_str()?, path: move path }
+}
+
+@derive(std.Json)
+priv struct ToolWork { who: Session, call: ToolCall, drawing: Option<McpDrawing> = .None }
+
+priv struct ToolWorker {
+    slot: i32
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    call: ToolCall
+    group: u64
+    wait: bool
+    start: u64
+    next: u64
+}
+
+priv struct ToolBatch {
+    pending: u64 = 0
+    answers: Vec<str> = []
+}
+
+// Slow tools get their own desma worker, so a hung client cannot hold up other chats or keep this process beyond EOF.
+priv fn start_tool(who: Session, call: ToolCall, group: u64, wait: bool, drawing: Option<McpDrawing>) -> ToolWorker
+needs { std.sys.Process, std.sys.Clock, Native } fails { Refused, std.sys.IoError } {
+    let path = executable()?
+    let slot = provide { std.mem.Arena } { Native.mcp_spawn(std.ffi.CStr.from_str(path) ?? fail Refused { status: 500, message: "Could not read the desma path." }) }
+    if slot < 0 { fail Refused { status: 503, message: "Too many desma tools are running. Try again." } }
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(ToolWork { who: who.clone(), call: call.clone(), drawing: drawing.clone() }))
+    let now = mono_ms()
+    ToolWorker { slot, input: move input, call: call.clone(), group, wait, start: now, next: now + 10000 }
+}
+
+// Only the MCP parent writes to its output. Each worker returns one line through a private pipe.
+pub fn run_mcp_call(root: str) -> () needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client, Web, std.tasks.Tasks, Native
+} fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    let work = std.json.decode_bytes<ToolWork>(bytes.view_of())?
+    print_line(answer_call(root, work.who, work.call, work.drawing))?
+}
+
+priv fn send_tool_answer(mut batches: Map<u64, ToolBatch>, group: u64, answer: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if group == 0 { if !answer.is_empty() { print_line(answer)? }; return }
+    let batch = batches.get_cloned(group) ?? ToolBatch {}
+    if !answer.is_empty() { batch.answers.push(answer.clone()) }
+    batch.pending -= 1
+    if batch.pending == 0 {
+        let _ = batches.remove(group)
+        if !batch.answers.is_empty() { print_line("[${std.text.join(batch.answers, ",")}]")? }
+    } else { batches.insert(group, move batch) }
+}
+
+priv fn worker_answer(mut work: ToolWorker, now: u64) -> Option<str> needs { Native, std.sys.Stdio } fails { std.sys.IoError } {
+    if !work.input.is_empty() {
+        let sent = Native.mcp_write(work.slot, work.input.view_of())
+        if sent > 0 { work.input.consume(sent.to_u64()) }
+        if work.input.is_empty() || sent < 0 { Native.mcp_close_input(work.slot); work.input.clear() }
+    }
+    // Read a bounded amount per wake to keep even a large image from holding up the input loop.
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(65536, 0)
+    let count = Native.mcp_read(work.slot, mut buffer.slice_mut(0, buffer.len()))
+    if count > 0 { work.output.push_bytes(buffer.view_range(0, count.to_u64())) }
+    if !work.output.is_empty() && work.output.view_of()[work.output.len() - 1] == '\n' {
+        return .Some((work.output.to_str() ?? "").trim())
+    }
+    if count == 0 {
+        return .Some(result_line(work.call.id, "{\"content\":[${text_item("The desma tool ended before answering. Try again.")}],\"isError\":true}"))
+    }
+    if work.wait && !work.call.progress.is_empty() && now >= work.next {
+        let elapsed = (now - work.start) / 1000
+        print_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${work.call.progress},\"progress\":$elapsed}}")?
+        work.next += 10000
+    }
+    .None
+}
+
+// Finish quick calls in input order. The held requests and other slow work can answer in any order.
+pub fn run_mcp(root: str) -> ()
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, Web, std.tasks.Tasks, Native }
+fails { std.sys.IoError, Refused } {
+    let agent = ""
+    let owner = random_hex(32)?
+    let shared = cli_session("")
+    // Discover from the MCP process itself. Its tool workers may start after the original parent is gone.
+    let app = agent_app()
+    let key = if shared.key.is_empty() { owner.clone() } else { shared.key.clone() }
+    let bytes = std.bytes.Bytes.new()
+    let workers: Vec<ToolWorker> = []
+    let batches: Map<u64, ToolBatch> = Map.new()
+    let serial: u64 = 0
+    let looked: u64 = 0
+    let until: u64 = 0
+    let used = false
+    defer {
+        workers.drain_with { move work => Native.mcp_end(work.slot) }
+        if used {
+            let who = Session { key: key.clone(), owner: owner.clone(), agent: link_name(agent) }
+            close_mcp(root, who)
+        }
+    }
+    while until == 0 || (!workers.is_empty() && mono_ms() < until) {
+        let now = mono_ms()
+        let deadline = until
+        for item in workers {
+            if item.wait && !item.call.progress.is_empty() && (deadline == 0 || item.next < deadline) { deadline = item.next }
+        }
+        let timeout: i32 = if deadline == 0 { -1 } else if deadline <= now { 0 } else { (deadline - now).to_i32() }
+        let ready = Native.mcp_poll(until == 0, timeout)
+        if until == 0 && ready != 0 {
+            if std.sys.Stdio.read_in(mut bytes)? == 0 {
+                until = mono_ms() + 1500
+                if !bytes.is_empty() { bytes.push_byte('\n') }
+            }
+            while std.bytes.find_byte_opt(bytes.view_range(looked, bytes.len()), '\n') is .Some(length) {
+                let end = looked + length
+                if !(bytes.view_range(0, end).to_str() ?? "?").trim().is_empty() {
+                    let (steps, together) = mcp_steps(mut agent, bytes.view_range(0, end))
+                    let group: u64 = if together { serial += 1; serial } else { 0 }
+                    if together { batches.insert(group, ToolBatch { pending: steps.len() }) }
+                    for step in steps {
+                        if step.client is .Some(info) {
+                            let name = if info.name.is_empty() { registration_name(shared) } else { info.name.clone() }
+                            if !name.is_empty() {
+                                let _ = register_client(root, ClientRegistration { name, version: info.version.clone(), at: 0, app: app.clone() })
+                            }
+                            if agent.is_empty() && shared.claude_code { agent = shared.agent.clone() }
+                        }
+                        if !step.cancel.is_empty() {
+                            if (workers.find_index { item => item.wait && item.call.id == step.cancel }) is .Some(index) {
+                                let .Ok(work) = try workers.remove(index) else { continue }
+                                Native.mcp_end(work.slot)
+                                send_tool_answer(mut batches, work.group, "")?
+                            }
+                        }
+                        if step.call is .Some(call) {
+                            used = true
+                            let who = Session { key: key.clone(), owner: owner.clone(), agent: link_name(agent), claude_code: shared.claude_code }
+                            let data = std.bytes.of_str(call.input)
+                            let wait = call.tool == "list_comments" && (wait_seconds(std.json.Cursor.new(data)) ?? 0) > 0
+                            // Reading a website, installing a brand and checking a design take their time and load the kit's own code.
+                            let install = call.tool == "export" && flagged(data, "install")
+                            let long = install || (call.tool == "show_design" && flagged(data, "check")) || (call.tool == "new_design" && !(std.json.Cursor.new(data).str_or("site", "") ?? "").is_empty())
+                            let draw = call.tool == "picture" || (call.tool == "export" && !install)
+                            let slow = wait || draw || long || call.tool == "photos" || call.tool == "upload" || call.tool == "cut_out"
+                            if !slow { send_tool_answer(mut batches, group, answer_call(root, who, call))? }
+                            else {
+                                let drawing: Option<McpDrawing> = if !draw { .None } else {
+                                    try { .Some(prepare_drawing(root, who, call)?) } catch {
+                                        Refused { message, .. } => { send_tool_answer(mut batches, group, tool_error(call.id, message))?; continue }
+                                        std.sys.IoError { kind, .. } => { send_tool_answer(mut batches, group, tool_error(call.id, io_message(kind)))?; continue }
+                                        std.json.Bad { .. } => { send_tool_answer(mut batches, group, tool_error(call.id, NOT_JSON))?; continue }
+                                        std.Malformed { .. } => { send_tool_answer(mut batches, group, tool_error(call.id, NOT_TEXT))?; continue }
+                                    }
+                                }
+                                try {
+                                    workers.push(start_tool(who, call, group, wait, drawing)?)
+                                } catch {
+                                    _ => send_tool_answer(mut batches, group, error_answer(call.id, -32603, "The desma tool could not start."))?
+                                }
+                            }
+                        } else { send_tool_answer(mut batches, group, step.answer)? }
+                    }
+                }
+                bytes.consume(end + 1)
+                looked = 0
+            }
+            looked = bytes.len()
+            if looked > MAX_BODY { print_line(error_answer("null", -32600, "Send fewer operations in each message."))?; return }
+        }
+        let i: u64 = 0
+        while i < workers.len() {
+            let waiting = workers[i].wait && until != 0
+            let ready: Option<str> = if waiting { .Some("") } else { worker_answer(mut workers[i], mono_ms())? }
+            if ready is .Some(answer) {
+                let .Ok(work) = try workers.remove(i) else { break }
+                Native.mcp_end(work.slot)
+                send_tool_answer(mut batches, work.group, answer)?
+            } else { i += 1 }
+        }
+    }
+}

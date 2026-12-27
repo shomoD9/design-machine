@@ -1,0 +1,1411 @@
+// Finds openly licensed pictures in the archives of ARCHIVES, stores them like uploads and keeps their credits.
+// main.blood starts "desma photos" and "desma credits" here and provides PublicWeb, cli.blood has photo_words read the words after
+// "photos", and mcp.blood offers photo_tool and credits_text as tools. finder.blood runs find_photos, list_photos and keep_photo
+// in a process of their own for the server, and routes.blood answers with design_credits. photos_tests.blood stands in for the
+// archives.
+//
+// The command does its own network work, so the server never waits for an archive. Only the search words go out, with the
+// name in ARCHIVE_AGENT. No archive needs an account or a key.
+namespace server
+
+const ARCHIVE_AGENT: str = "Desma/0.3 (command line)"
+const COMMONS: str = "Wikimedia Commons"
+const OPENVERSE: str = "Openverse"
+const MET: str = "The Met"
+const CLEVELAND: str = "Cleveland Museum of Art"
+const WELLCOME: str = "Wellcome Collection"
+const NASA: str = "NASA"
+
+// The archives, in the order in which their notes are printed. Blood keeps no functions in a list, so an entry names its way,
+// and pictures_of says for each way what to ask and how to read the answer. Another archive is one more entry and its way.
+priv enum Way { Commons, Openverse, Met, Cleveland, Wellcome, Nasa }
+priv struct Archive { name: str, way: Way }
+priv const ARCHIVES: [Archive; 6] = [Archive { name: COMMONS, way: .Commons }, Archive { name: OPENVERSE, way: .Openverse }, Archive { name: MET, way: .Met },
+    Archive { name: CLEVELAND, way: .Cleveland }, Archive { name: WELLCOME, way: .Wellcome }, Archive { name: NASA, way: .Nasa }]
+
+// An agent waits for this command, and archives have asked for minutes with Retry-After. A request that is asked to wait
+// longer than MAX_WAIT gives up, and when COMMAND_MS is over the command answers with what it has.
+const REQUEST_MS: u64 = 12000
+const TRIES: u64 = 3
+const MAX_WAIT: u64 = 5000
+const COMMAND_MS: u64 = 45000
+// How long the other archives still have when those that have answered are enough.
+const PATIENCE_MS: u64 = 2000
+// The Met names objects in its search, and each is looked up on its own.
+const MET_API: str = "https://collectionapi.metmuseum.org/public/collection"
+const MET_OBJECTS: u64 = 20
+const MET_AT_ONCE: u64 = 8
+const SHEET_MS: u64 = 10000
+const MAX_HOPS: u64 = 5
+// How many files are downloaded at once. Wikimedia allows a client two.
+const DOWNLOADS: u64 = 2
+const MAX_PHOTOS: u64 = 12
+// A list stores nothing, so it can be longer. It is long enough for a person to choose from at ENOUGH_LISTED, and no further
+// words are tried then, because Openverse answers a client without an account only a few times a day.
+const MAX_LISTED: u64 = 30
+const ENOUGH_LISTED: u64 = 8
+// A page of search results is far below this.
+const MAX_ANSWER: u64 = 8 * 1024 * 1024
+
+// A file with one of these words in its title or name is most often a drawing of data or a page of text. The same words are
+// let through when they are part of the search. A coat of arms is looked for on its own.
+const LEFT_OUT: [str; 16] = ["map", "logo", "diagram", "chart", "flag", "icon", "seal", "signature", "plan", "scheme", "graph",
+    "screenshot", "svg", "text", "document", "page"]
+
+// The way to the archives. It is a service of its own, so that no code can take the client for the local server instead.
+pub shareable service Web {
+    fn fetch(request: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
+}
+
+// Hands requests to the client around it. main.blood gives it one that takes HTTPS only and refuses private addresses.
+pub layer PublicWeb: Web needs { http.Client } {
+    fn fetch(request: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { http.Client.execute(request)? }
+}
+
+pub struct PhotoSearch {
+    pub words: str
+    pub count: u64 = 6
+    pub min: u64 = 1000
+    pub shape: str = ""
+}
+
+// A picture as an archive describes it, before its file has been seen. finder.blood sends it between processes as JSON.
+@derive(std.Json)
+pub struct Candidate {
+    pub archive: str
+    pub address: str
+    pub file: str
+    pub kind: str
+    pub title: str
+    pub author: str
+    pub licence: str
+    pub licence_url: str
+    pub page: str
+    // Both are 0 when the archive does not give the size.
+    pub w: u64
+    pub h: u64
+    // The name of a file that is kept on Commons, which Openverse lists too. Empty for a file from anywhere else.
+    pub commons_file: str = ""
+    // A small picture for a list of results, on the archive's own host.
+    pub thumb: str = ""
+    // The width divided by the height, from an archive that gives proportions without a size. 0 when they are not known either.
+    pub ratio: f64 = 0.0
+}
+
+// A stored picture. Its size is the one of its bytes.
+pub struct Photo {
+    pub src: str
+    pub w: u64
+    pub h: u64
+    pub title: str
+    pub author: str
+    pub licence: str
+    pub licence_url: str
+    pub page: str
+    pub archive: str
+}
+
+// `problem` is why the command had to stop before it was done, such as a full disk. `notes` say what else the caller should know.
+pub struct Found {
+    pub photos: Vec<Photo> = []
+    pub notes: Vec<str> = []
+    pub problem: str = ""
+}
+
+// Why a request gave nothing. `offline` means that no connection could be made at all.
+pub struct WebFailed { pub why: str, pub offline: bool = false }
+
+// ---- The words of the command
+
+// It has more options than the table in cli.blood holds, so it reads its own. None means that the syntax is wrong.
+pub fn photo_words(args: Vec<str>) -> Option<Arguments> {
+    let result = Arguments { command: "photos" }
+    let used: Vec<str> = []
+    let i: u64 = 1
+    let options = true
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if options && arg == "--" {
+            options = false
+            continue
+        }
+        if !options || !arg.starts_with("--") {
+            result.operands.push(arg.clone())
+            continue
+        }
+        if used.contains(arg) || i >= args.len() { return .None }
+        used.push(arg.clone())
+        let value = args[i]
+        i += 1
+        match arg {
+            "--count" => { result.count = std.num.parse_u64(value) ?? 0 }
+            "--min" => { result.min = std.num.parse_u64(value) ?? 0 }
+            "--shape" => { result.shape = value.clone() }
+            "--sheet" => { result.sheet = value.clone() }
+            _ => return .None
+        }
+        if value.is_empty() { return .None }
+    }
+    if result.count == 0 || result.count > MAX_PHOTOS || result.min == 0 || !shape_name(result.shape) { return .None }
+    if single_spaced(std.text.join(result.operands, " ")).is_empty() { return .None }
+    .Some(move result)
+}
+
+priv fn shape_name(shape: str) -> bool { shape == "" || shape == "wide" || shape == "tall" || shape == "square" }
+
+// ---- Reading what the archives answer
+
+// The words of a text with one space between them. Control characters go too, because these texts reach a terminal.
+priv fn single_spaced(text: str) -> str {
+    let plain = ""
+    let gap = false
+    for c in text.chars() {
+        if c <= 0x20 || (c >= 0x7f && c <= 0xa0) || std.text.is_whitespace(c) {
+            gap = true
+            continue
+        }
+        if gap && !plain.is_empty() { plain.push(" ") }
+        gap = false
+        std.text.push_char(mut plain, c)
+    }
+    plain
+}
+
+// What stands for an entity such as "amp" or "#233".
+priv fn entity(name: str) -> Option<str> {
+    match name {
+        "amp" => return .Some("&")
+        "lt" => return .Some("<")
+        "gt" => return .Some(">")
+        "quot" => return .Some("\"")
+        "apos" => return .Some("'")
+        "nbsp" => return .Some(" ")
+        _ => ()
+    }
+    if name.len() < 2 || name.byte(0) != '#' { return .None }
+    let hex = name.len() > 2 && (name.byte(1) == 'x' || name.byte(1) == 'X')
+    let digits = if hex { name[2..name.len()] } else { name[1..name.len()] }
+    let code = std.num.parse_u64_radix(digits, if hex { 16 } else { 10 }) ?? 0
+    if code == 0 || code > 0x10ffff { return .None }
+    let text = ""
+    // Half of a surrogate pair is no character.
+    std.text.push_char(mut text, std.text.Char.check(code.to_u32()) ?? return .None)
+    .Some(text)
+}
+
+priv fn decoded(text: str) -> str {
+    let plain = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let start = text.find_from("&", i) ?? text.len()
+        plain.push(text[i..start])
+        if start == text.len() { break }
+        let end = text.find_from(";", start) ?? text.len()
+        let known: Option<str> = if end < text.len() && end - start <= 10 { entity(text[start + 1..end]) } else { .None }
+        plain.push(known ?? "&")
+        i = if known.is_some() { end + 1 } else { start + 1 }
+    }
+    plain
+}
+
+// Leave out the tags of a text and read its entities. Commons writes authors as HTML and repeats some in a span that a browser
+// does not show, so what such a span holds goes as well.
+pub fn html_text(html: str) -> str {
+    let shown = ""
+    let i: u64 = 0
+    while i < html.len() {
+        let start = html.find_from("<", i) ?? html.len()
+        shown.push(html[i..start])
+        if start == html.len() { break }
+        let end = html.find_from(">", start) ?? html.len()
+        if end == html.len() {
+            shown.push(html[start..end])
+            break
+        }
+        let tag = std.text.ascii_lower_str(html[start..end].clone())
+        i = end + 1
+        if tag.starts_with("<span") && tag.replace(" ", "").contains("display:none") { i = (html.find_from("</span>", i) ?? html.len() - 7) + 7 }
+    }
+    single_spaced(decoded(shown))
+}
+
+// What the archives call a type, or the ending of a file name, as the word that picture_type uses. Empty for what the upload
+// route does not take, and for SVG, which has no pixels to choose by.
+priv fn picture_kind(name: str) -> str {
+    let word = std.text.ascii_lower_str(name).replace("image/", "")
+    match word {
+        "jpg" | "jpeg" | "pjpeg" => "jpg"
+        "png" | "webp" | "gif" | "avif" => word
+        _ => ""
+    }
+}
+
+// The archives list some files under http. They are asked for over HTTPS all the same. Empty for anything else.
+priv fn secure(address: str) -> str {
+    if address.starts_with("https://") { return address.clone() }
+    if address.starts_with("http://") { return "https://${address[7..address.len()]}" }
+    ""
+}
+
+priv fn web_address(text: str) -> bool { text.starts_with("https://") || text.starts_with("http://") }
+
+// The last part of an address, as it was before it was encoded.
+priv fn address_file(address: str) -> str {
+    let parts = address.split("?")[0].split("#")[0].split("/")
+    let last = parts[parts.len() - 1]
+    let name = ""
+    if (try std.url.decode_component(last, mut name)) is .Ok(_) { name } else { last.clone() }
+}
+
+priv struct Licence { rank: u64, url: str }
+
+// The licences this command accepts, from the freest on: public domain, attribution, and attribution with share-alike. The
+// archives write them as "Public domain", "CC BY 4.0" or "CC BY-SA 3.0 de". None for all others, such as those with NC or ND.
+priv fn licence_of(label: str) -> Option<Licence> {
+    let words = single_spaced(std.text.ascii_lower_str(label)).split(" ")
+    if words[0] == "cc" && words.len() > 1 { words = words.slice(1, words.len()) }
+    let last = words[words.len() - 1]
+    let plain = std.text.join(if words.len() > 1 && last == "1.0" { words.slice(0, words.len() - 1) } else { words.clone() }, " ")
+    if plain == "cc0" || plain == "0" { return .Some(Licence { rank: 0, url: "https://creativecommons.org/publicdomain/zero/1.0/" }) }
+    if plain == "public domain" || plain == "public domain mark" || plain == "pdm" {
+        return .Some(Licence { rank: 0, url: "https://creativecommons.org/publicdomain/mark/1.0/" })
+    }
+    if words.len() > 3 || (words[0] != "by" && words[0] != "by-sa") { return .None }
+    let rank: u64 = if words[0] == "by" { 1 } else { 2 }
+    if words.len() == 1 { return .Some(Licence { rank, url: "https://creativecommons.org/licenses/" }) }
+    // The version, and the country of a licence that was written for one.
+    let digits = words[1].split(".")
+    if digits.len() != 2 || (std.num.parse_u64(digits[0]) ?? 1000) > 99 || (std.num.parse_u64(digits[1]) ?? 1000) > 99 { return .None }
+    let url = "https://creativecommons.org/licenses/${words[0]}/${words[1]}/"
+    if words.len() == 3 {
+        let country = words[2]
+        if country.len() < 2 || country.len() > 3 { return .None }
+        for i in 0..country.len() { if country.byte(i) < 'a' || country.byte(i) > 'z' { return .None } }
+        url = "$url$country/"
+    }
+    .Some(Licence { rank, url })
+}
+
+// Fields of the archives' JSON. One that is missing or of another type is empty, so that a single odd entry spoils nothing.
+priv fn text_in(value: std.json.Cursor, name: str) -> str { (value.opt_str(name) ?? .None) ?? "" }
+priv fn number_in(value: std.json.Cursor, name: str) -> u64 { (value.opt_u64(name) ?? .None) ?? 0 }
+priv fn part_in(value: std.json.Cursor, name: str) -> Option<std.json.Cursor> { value.opt_field(name) ?? .None }
+
+// The words of a search as a part of an address.
+priv fn encoded(words: str) -> str {
+    let query = ""
+    std.url.encode_component(mut query, words)
+    query
+}
+
+// Longer than any real title or author, and short enough for a line.
+priv fn shown_text(html: str) -> str { cut(html_text(html), 300) }
+
+priv fn commons_address(words: str, min: u64, thumbs: bool = false) -> str {
+    let query = encoded("$words filetype:bitmap")
+    // Commons keeps thumbnails of these widths ready. Any other has to be made first.
+    let width: u64 = if min > 1920 { 3840 } else { 1920 }
+    // One answer holds only one width of a file. A second module of the same request gives the small one, which only a list needs.
+    let (module, small) = if thumbs { ("%7Cpageimages", "&piprop=thumbnail&pithumbsize=500&pilimit=50") } else { ("", "") }
+    "https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=30&gsrsearch=$query&prop=imageinfo$module&iiprop=url%7Csize%7Cmime%7Cthumbmime%7Cextmetadata&iiextmetadatafilter=Artist%7CLicenseShortName%7CLicenseUrl&iiurlwidth=$width$small"
+}
+
+priv fn openverse_address(words: str, shape: str) -> str {
+    let query = encoded(words)
+    let ratio = if shape.is_empty() { "" } else { "&aspect_ratio=$shape" }
+    // Twenty is the most that Openverse gives to a client without an account.
+    "https://api.openverse.org/v1/images/?q=$query&page_size=20&license=cc0,pdm,by,by-sa$ratio"
+}
+
+// One result of Commons. The thumbnail is asked for when it is large enough, and the original otherwise.
+priv fn commons_candidate(entry: std.json.Cursor, min: u64) -> Candidate fails { std.json.Bad } {
+    let info = entry.field("imageinfo")?.index(0)?
+    let details = info.opt_field("extmetadata")?
+    let thumb_w = number_in(info, "thumbwidth")
+    let thumb_h = number_in(info, "thumbheight")
+    // For a small original Commons repeats the width that was asked for, with the address of the original. Compare the two.
+    let thumb = thumb_w < number_in(info, "width") && std.num.min(thumb_w, thumb_h) >= min && !text_in(info, "thumburl").is_empty()
+    // An original that the upload route would refuse is not asked for, and neither is one without a size, which Commons always gives.
+    let fits = thumb || (number_in(info, "size") <= MAX_BODY && number_in(info, "width") > 0 && number_in(info, "height") > 0)
+    let mime = text_in(info, "mime")
+    let made = if thumb { text_in(info, "thumbmime") } else { "" }
+    let file = std.text.strip_prefix(text_in(entry, "title"), "File:") ?? text_in(entry, "title")
+    let detail: Vec<str> = []
+    for name in ["Artist", "LicenseShortName", "LicenseUrl"] {
+        let found: Option<std.json.Cursor> = if details is .Some(all) { all.opt_field(name)? } else { .None }
+        detail.push(if found is .Some(value) { text_in(value, "value") } else { "" })
+    }
+    // What follows "?" only tells Commons where the address was read.
+    let address = secure(text_in(info, if thumb { "thumburl" } else { "url" })).split("?")[0].clone()
+    let known = licence_of(detail[1])
+    // Commons gives the original here when that is the smaller one.
+    let small = if entry.opt_field("thumbnail")? is .Some(found) { secure(text_in(found, "source")).split("?")[0].clone() } else { "" }
+    Candidate {
+        archive: COMMONS, address: if fits { address.clone() } else { "" }, file: file.clone(), kind: picture_kind(if made.is_empty() { mime } else { made }),
+        title: shown_text(without_ending(file)), author: shown_text(detail[0]), licence: single_spaced(detail[1]),
+        licence_url: if web_address(detail[2]) { detail[2].clone() } else if known is .Some(licence) { licence.url } else { "" },
+        page: text_in(info, "descriptionurl"), w: if thumb { thumb_w } else { number_in(info, "width") },
+        h: if thumb { thumb_h } else { number_in(info, "height") }, commons_file: file, thumb: if small.is_empty() { address } else { small }
+    }
+}
+
+pub fn commons_candidates(answer: [u8], min: u64) -> Vec<Candidate> fails { std.json.Bad, WebFailed } {
+    let value = std.json.Cursor.new(answer)
+    if value.opt_field("error")? is .Some(error) { fail WebFailed { why: "the archive refused the search (${text_in(error, "code")})" } }
+    // Without a result there is no list at all.
+    let query = value.opt_field("query")? ?? return []
+    let pages = query.opt_field("pages")? ?? return []
+    let found: Vec<(u64, Candidate)> = []
+    while pages.next_field()? is .Some(entry) {
+        if (try commons_candidate(entry.value, min)) is .Ok(candidate) { found.push((number_in(entry.value, "index"), candidate)) }
+    }
+    // The results are keyed by page, and "index" is their place in the search.
+    found.sort_by { (a: (u64, Candidate), b: (u64, Candidate)) -> std.Ordering => a.0.cmp(b.0) }
+    found.map { item => item.1.clone() }
+}
+
+priv fn openverse_candidate(entry: std.json.Cursor) -> Candidate {
+    let slug = std.text.ascii_lower_str(text_in(entry, "license"))
+    let name = match slug { "cc0" => "CC0", "pdm" => "Public domain", "by" => "CC BY", "by-sa" => "CC BY-SA", _ => "" }
+    let licence = if name.is_empty() { "" } else { single_spaced("$name ${text_in(entry, "license_version")}") }
+    let known = licence_of(licence)
+    let address = secure(text_in(entry, "url"))
+    let file = address_file(address)
+    let kind = picture_kind(text_in(entry, "filetype"))
+    let title = shown_text(text_in(entry, "title"))
+    let given = text_in(entry, "license_url")
+    let small = secure(text_in(entry, "thumbnail"))
+    // Openverse leaves out the size of some pictures. They come from anywhere, so they are not worth a download to find out.
+    let fits = number_in(entry, "filesize") <= MAX_BODY && number_in(entry, "width") > 0 && number_in(entry, "height") > 0
+    Candidate {
+        archive: OPENVERSE, address: if fits { address.clone() } else { "" }, file: file.clone(),
+        kind: if kind.is_empty() { picture_kind(file_extension(file)) } else { kind },
+        title: if title.is_empty() { shown_text(without_ending(file)) } else { title }, author: shown_text(text_in(entry, "creator")), licence,
+        licence_url: if web_address(given) { given } else if known is .Some(found) { found.url } else { "" },
+        page: text_in(entry, "foreign_landing_url"), w: number_in(entry, "width"), h: number_in(entry, "height"),
+        commons_file: if address.starts_with("https://upload.wikimedia.org/") { file.clone() } else { "" }, thumb: if small.is_empty() { address } else { small }
+    }
+}
+
+pub fn openverse_candidates(answer: [u8]) -> Vec<Candidate> fails { std.json.Bad } {
+    let results = std.json.Cursor.new(answer).opt_field("results")? ?? return []
+    let found: Vec<Candidate> = []
+    while results.next_elem()? is .Some(entry) { found.push(openverse_candidate(entry)) }
+    found
+}
+
+// The four archives below search what is written about a picture and about the museum too, so their readers leave out a picture
+// that does not have one word of the search in the texts that are given here.
+priv fn speaks_of(texts: Vec<str>, asked: Vec<str>) -> bool {
+    let there = plain_words(std.text.join(texts, " "))
+    asked.is_empty() || asked.any { word => there.contains(word) }
+}
+
+priv fn met_address(words: str) -> str {
+    "$MET_API/v1.1/search?hasImages=true&isPublicDomain=true&q=${encoded(words)}&limit=$MET_OBJECTS"
+}
+
+// The numbers of the objects that the Met found. Without a result it writes null.
+pub fn met_objects(answer: [u8]) -> Vec<u64> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(answer).opt_field("objectIDs")? ?? return []
+    let found: Vec<u64> = []
+    while list.next_elem()? is .Some(entry) { if (try entry.as_u64()) is .Ok(number) { found.push(number) } }
+    found.slice(0, std.num.min(found.len(), MET_OBJECTS))
+}
+
+// One object of the Met. Some have no picture, although only those with one were asked for. None for them, and for one whose
+// picture is not in the public domain.
+pub fn met_candidate(answer: [u8], asked: Vec<str>) -> Option<Candidate> fails { std.json.Bad } {
+    let entry = std.json.Cursor.new(answer)
+    let address = secure(text_in(entry, "primaryImage")).replace(" ", "%20")
+    if address.is_empty() || entry.opt_bool("isPublicDomain")? != .Some(true) { return .None }
+    // The tags are its keywords. The artist counts as well: a print by Hokusai rarely has his name in its title.
+    let texts: Vec<str> = [text_in(entry, "title"), text_in(entry, "artistDisplayName")]
+    if part_in(entry, "tags") is .Some(tags) { while tags.next_elem()? is .Some(tag) { texts.push(text_in(tag, "term")) } }
+    if !speaks_of(texts, asked) { return .None }
+    let file = address_file(address)
+    let title = shown_text(texts[0])
+    let small = secure(text_in(entry, "primaryImageSmall")).replace(" ", "%20")
+    .Some(Candidate {
+        archive: MET, address: address.clone(), file: file.clone(), kind: picture_kind(file_extension(file)), title: if title.is_empty() { shown_text(without_ending(file)) } else { title },
+        author: shown_text(texts[1]), licence: "CC0", licence_url: "https://creativecommons.org/publicdomain/zero/1.0/", page: text_in(entry, "objectURL"),
+        w: 0, h: 0, thumb: if small.is_empty() { address } else { small }
+    })
+}
+
+priv fn cleveland_address(words: str) -> str { "https://openaccess-api.clevelandart.org/api/artworks/?q=${encoded(words)}&cc0=1&has_image=1&limit=30" }
+
+// One file of a picture that an archive has in several sizes. `bytes` is 0 when that is not known.
+priv struct Shot { address: str = "", w: u64 = 0, h: u64 = 0, bytes: u64 = 0 }
+
+// Cleveland writes its numbers as text.
+priv fn cleveland_shot(images: std.json.Cursor, name: str) -> Shot {
+    let image = part_in(images, name) ?? return Shot {}
+    Shot { address: secure(text_in(image, "url")).replace(" ", "%20"), w: std.num.parse_u64(text_in(image, "width")) ?? 0, h: std.num.parse_u64(text_in(image, "height")) ?? 0,
+        bytes: std.num.parse_u64(text_in(image, "filesize")) ?? 0 }
+}
+
+priv fn cleveland_candidate(entry: std.json.Cursor, asked: Vec<str>) -> Option<Candidate> fails { std.json.Bad } {
+    let images = entry.field("images")?
+    let (small, large) = (cleveland_shot(images, "web"), cleveland_shot(images, "print"))
+    // Some have no print. The third file, "full", is a TIFF.
+    let shot = if large.address.is_empty() || large.bytes > MAX_BODY { small.clone() } else { large }
+    let creators: Vec<str> = []
+    if part_in(entry, "creators") is .Some(list) { while list.next_elem()? is .Some(creator) { creators.push(shown_text(text_in(creator, "description"))) } }
+    let author = std.text.join(creators.filter { name => !name.is_empty() }, "; ")
+    if !speaks_of([text_in(entry, "title"), html_text(text_in(entry, "description")), author.clone()], asked) { return .None }
+    let file = address_file(shot.address)
+    let title = shown_text(text_in(entry, "title"))
+    .Some(Candidate {
+        archive: CLEVELAND, address: shot.address.clone(), file: file.clone(), kind: picture_kind(file_extension(file)), title: if title.is_empty() { shown_text(without_ending(file)) } else { title },
+        author: cut(author, 300), licence: if text_in(entry, "share_license_status") == "CC0" { "CC0" } else { "" }, licence_url: "https://creativecommons.org/publicdomain/zero/1.0/",
+        page: text_in(entry, "url"), w: shot.w, h: shot.h, thumb: if small.address.is_empty() { shot.address } else { small.address }
+    })
+}
+
+pub fn cleveland_candidates(answer: [u8], asked: Vec<str>) -> Vec<Candidate> fails { std.json.Bad } {
+    let data = std.json.Cursor.new(answer).opt_field("data")? ?? return []
+    let found: Vec<Candidate> = []
+    while data.next_elem()? is .Some(entry) { if (try cleveland_candidate(entry, asked)) is .Ok(.Some(candidate)) { found.push(candidate) } }
+    found
+}
+
+priv fn wellcome_address(words: str) -> str { "https://api.wellcomecollection.org/catalogue/v2/images?query=${encoded(words)}&locations.license=pdm,cc0,cc-by&pageSize=30" }
+
+priv fn wellcome_candidate(entry: std.json.Cursor, min: u64, asked: Vec<str>) -> Option<Candidate> fails { std.json.Bad } {
+    let source = entry.field("source")?
+    let place = entry.field("locations")?.index(0)?
+    let terms = place.field("license")?
+    // The title is the only text about the picture in this answer.
+    if !speaks_of([text_in(source, "title")], asked) { return .None }
+    let base = std.text.strip_suffix(secure(text_in(place, "url")), "/info.json") ?? return .None
+    let name = address_file(base)
+    let ratio = (entry.opt_f64("aspectRatio") ?? .None) ?? 0.0
+    // The host makes a picture of any width and never enlarges one. 1920 is what Commons is asked for too. The original takes several
+    // times as long, so it is for a search that needs more pixels, and for a picture whose proportions are not known. They are
+    // rounded, which the hundredth is for.
+    let side = if ratio > 1.0 { 1920.0 / ratio } else { 1920.0 }
+    let width = if ratio > 0.0 && side >= min.to_f64() * 1.01 { "1920," } else { "full" }
+    // The version is a part of the licence's address, such as "licenses/by/4.0".
+    let versions = text_in(terms, "url").split("/").filter { part => part.contains(".") && part.byte(0) >= '0' && part.byte(0) <= '9' }
+    let licence = match text_in(terms, "id") {
+        "pdm" => "Public domain"
+        "cc0" => "CC0"
+        "cc-by" => if versions.is_empty() { "CC BY" } else { "CC BY ${versions[0]}" }
+        _ => ""
+    }
+    let title = shown_text(text_in(source, "title"))
+    .Some(Candidate {
+        archive: WELLCOME, address: "$base/full/$width/0/default.jpg", file: "$name.jpg", kind: "jpg", title: if title.is_empty() { shown_text(name) } else { title },
+        author: shown_text(text_in(place, "credit")), licence, licence_url: secure(text_in(terms, "url")), page: "https://wellcomecollection.org/works/${encoded(text_in(source, "id"))}",
+        w: 0, h: 0, thumb: "$base/full/400,/0/default.jpg", ratio
+    })
+}
+
+pub fn wellcome_candidates(answer: [u8], min: u64, asked: Vec<str>) -> Vec<Candidate> fails { std.json.Bad } {
+    let results = std.json.Cursor.new(answer).opt_field("results")? ?? return []
+    let found: Vec<Candidate> = []
+    while results.next_elem()? is .Some(entry) { if (try wellcome_candidate(entry, min, asked)) is .Ok(.Some(candidate)) { found.push(candidate) } }
+    found
+}
+
+priv fn nasa_address(words: str) -> str { "https://images-api.nasa.gov/search?q=${encoded(words)}&media_type=image&page_size=30" }
+
+priv fn nasa_candidate(entry: std.json.Cursor, asked: Vec<str>) -> Option<Candidate> fails { std.json.Bad } {
+    let data = entry.field("data")?.index(0)?
+    let id = text_in(data, "nasa_id")
+    let title = shown_text(text_in(data, "title"))
+    let about = html_text(text_in(data, "description"))
+    let creator = shown_text(text_in(data, "secondary_creator"))
+    // What NASA makes is free. It also shows pictures of others, and says so in these texts.
+    let rights = std.text.lower("$title $about $creator ${text_in(data, "photographer")}")
+    if rights.contains("copyright") || rights.contains("©") || rights.contains("&copy;") { return .None }
+    let texts = [title.clone(), about].to_vec()
+    if part_in(data, "keywords") is .Some(list) { while list.next_elem()? is .Some(word) { texts.push(word.as_str() ?? "") } }
+    if !speaks_of(texts, asked) { return .None }
+    // The original is the one that is called canonical. Without one, or with one that is no picture we take, it is the widest.
+    let best = Shot {}
+    let small = Shot {}
+    let ratio = 0.0
+    let whole = false
+    let links = entry.field("links")?
+    while links.next_elem()? is .Some(link) {
+        let shot = Shot { address: secure(text_in(link, "href")).replace(" ", "%20"), w: number_in(link, "width"), h: number_in(link, "height"), bytes: number_in(link, "size") }
+        if shot.w > 0 && shot.h > 0 { ratio = shot.w.to_f64() / shot.h.to_f64() }
+        if picture_kind(file_extension(address_file(shot.address))).is_empty() || shot.bytes > MAX_BODY { continue }
+        // The least that is at least 400 wide goes into a list.
+        if shot.w >= 400 && (small.w == 0 || shot.w < small.w) { small = shot.clone() }
+        let canonical = text_in(link, "rel") == "canonical"
+        if canonical || (!whole && (best.address.is_empty() || shot.w > best.w)) { best = shot }
+        whole = whole || canonical
+    }
+    let file = address_file(best.address)
+    let center = shown_text(text_in(data, "center"))
+    .Some(Candidate {
+        archive: NASA, address: best.address.clone(), file: file.clone(), kind: picture_kind(file_extension(file)), title: if title.is_empty() { shown_text(id) } else { title },
+        author: if !creator.is_empty() { creator } else if center.is_empty() { "NASA" } else { "NASA/$center" }, licence: "Public domain",
+        licence_url: "https://www.nasa.gov/nasa-brand-center/images-and-media/", page: "https://images.nasa.gov/details/${encoded(id)}",
+        w: best.w, h: best.h, thumb: if small.address.is_empty() { best.address } else { small.address }, ratio
+    })
+}
+
+pub fn nasa_candidates(answer: [u8], asked: Vec<str>) -> Vec<Candidate> fails { std.json.Bad } {
+    let collection = std.json.Cursor.new(answer).opt_field("collection")? ?? return []
+    let items = collection.opt_field("items")? ?? return []
+    let found: Vec<Candidate> = []
+    while items.next_elem()? is .Some(entry) { if (try nasa_candidate(entry, asked)) is .Ok(.Some(candidate)) { found.push(candidate) } }
+    found
+}
+
+// ---- Choosing
+
+priv fn without_ending(file: str) -> str {
+    let parts = file.split(".")
+    let last = std.text.ascii_lower_str(parts[parts.len() - 1])
+    if parts.len() < 2 || (picture_kind(last).is_empty() && last != "tif" && last != "tiff") { return file.clone() }
+    file[0..file.len() - last.len() - 1].clone()
+}
+
+// The words of a text in lower case. Everything but Latin letters and digits separates them.
+priv fn latin_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    for i in 0..text.len() + 1 {
+        let b: u8 = if i < text.len() { std.text.ascii_lower(text.byte(i)) } else { ' ' }
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            word.push_byte(b)
+        } else if !word.is_empty() {
+            words.push(word.to_str() ?? "")
+            word.clear()
+        }
+    }
+    words
+}
+
+// The words that a search and a title are compared by: in lower case, without a final "s", and each once.
+priv fn plain_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in "${std.text.lower(text)} ".chars() {
+        if std.text.is_alphanumeric(c) {
+            std.text.push_char(mut word, c)
+            continue
+        }
+        let plain = if word.len() > 1 { std.text.strip_suffix(word, "s") ?? word.clone() } else { word.clone() }
+        if !plain.is_empty() && !words.contains(plain) { words.push(plain) }
+        word = ""
+    }
+    words
+}
+
+priv fn left_out_word(candidate: Candidate, asked: Vec<str>) -> bool {
+    let words = latin_words("${candidate.title} ${candidate.file}")
+    for i in 0..words.len() {
+        for word in LEFT_OUT { if words[i] == word && !asked.contains(word) { return true } }
+        if i + 2 < words.len() && words[i] == "coat" && words[i + 1] == "of" && words[i + 2] == "arms" && !asked.contains("arms") { return true }
+    }
+    false
+}
+
+// Up to a fifth longer than high still counts as square.
+priv fn has_shape(w: u64, h: u64, shape: str) -> bool {
+    match shape {
+        "wide" => w * 10 > h * 12
+        "tall" => h * 10 > w * 12
+        "square" => w * 10 <= h * 12 && h * 10 <= w * 12
+        _ => true
+    }
+}
+
+priv fn sizeless(candidate: Candidate) -> bool { candidate.w == 0 && candidate.h == 0 }
+
+// A size that is not known passes, because the bytes of the file are measured too. Its shape has to be known when one is asked for.
+priv fn fits(candidate: Candidate, search: PhotoSearch) -> bool {
+    if !sizeless(candidate) {
+        return std.num.min(candidate.w, candidate.h) >= search.min && candidate.w <= 1000000 && candidate.h <= 1000000 && has_shape(candidate.w, candidate.h, search.shape)
+    }
+    if search.shape.is_empty() { return true }
+    candidate.ratio > 0.0 && candidate.ratio < 1000.0 && has_shape((candidate.ratio * 10000.0).to_u64(), 10000, search.shape)
+}
+
+pub fn usable(candidate: Candidate, search: PhotoSearch) -> bool {
+    !candidate.address.is_empty() && !candidate.kind.is_empty() && web_address(candidate.page) && licence_of(candidate.licence).is_some()
+        && fits(candidate, search) && !left_out_word(candidate, latin_words(search.words))
+}
+
+// What has been offered already, in this round or an earlier one with more words. `numbers` are those of the museums.
+pub struct Seen { pub keys: Vec<str> = [], pub numbers: Vec<str> = [] }
+
+// Wellcome ends a title with a full stop, and Commons has the same one without it.
+priv fn title_key(title: str) -> str {
+    let key = single_spaced(std.text.lower(without_ending(std.text.strip_prefix(title, "File:") ?? title.clone())).replace("_", " "))
+    std.text.strip_suffix(key, ".") ?? key.clone()
+}
+
+// The number that a museum has given a picture, such as V0021216, DP123456, 1949.526 or PIA16621. It is in the name of the file.
+priv fn museum_number(candidate: Candidate) -> str {
+    if candidate.archive == COMMONS || candidate.archive == OPENVERSE { return "" }
+    let name = title_key(candidate.file).split("~")[0]
+    let number = std.text.strip_suffix(name, " print") ?? std.text.strip_suffix(name, " web") ?? name.clone()
+    // A short one could be anything.
+    if number.len() < 6 { "" } else { number }
+}
+
+// Whether the number stands in a text by itself, and is no part of a longer one.
+priv fn number_part(b: u8) -> bool { b == '.' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') }
+priv fn has_number(text: str, number: str) -> bool {
+    let at = text.find(number) ?? return false
+    let end = at + number.len()
+    (at == 0 || !number_part(text.byte(at - 1))) && (end == text.len() || !number_part(text.byte(end)))
+}
+
+// The same picture is often in two archives. It is known by its address, its title, or its name on Commons, where many pictures
+// of the museums are too, mostly under a longer name that ends in the museum's number.
+priv fn is_new(mut seen: Seen, candidate: Candidate) -> bool {
+    let keys: Vec<str> = ["address ${candidate.address.split("#")[0]}"]
+    let title = title_key(candidate.title)
+    if !title.is_empty() { keys.push("title $title") }
+    if !candidate.commons_file.is_empty() { keys.push("title ${title_key(candidate.commons_file)}") }
+    let number = museum_number(candidate)
+    if (keys.any { key => seen.keys.contains(key) }) { return false }
+    if number.is_empty() {
+        if (seen.numbers.any { known => keys.any { key => has_number(key, known) } }) { return false }
+    } else {
+        if (seen.keys.any { key => has_number(key, number) }) { return false }
+        seen.numbers.push(number)
+    }
+    for key in keys { seen.keys.push(key.clone()) }
+    true
+}
+
+// Pictures with every word of the search in their titles come first, then those with one word less, and so on. `lanes` holds what
+// each archive has.
+pub fn ranked(lanes: Vec<Vec<Candidate>>, words: str, mut seen: Seen) -> Vec<Candidate> {
+    let asked = plain_words(words)
+    let order: Vec<Candidate> = []
+    for missing in 0..asked.len() + 1 {
+        let group: Vec<Vec<Candidate>> = []
+        for list in lanes {
+            let part = list.filter { candidate => title_words(candidate, asked) + missing == asked.len() }
+            if !part.is_empty() { group.push(part) }
+        }
+        take_turns(move group, mut seen, mut order)
+    }
+    order
+}
+
+priv fn title_words(candidate: Candidate, asked: Vec<str>) -> u64 {
+    let title = plain_words(candidate.title)
+    asked.filter { word => title.contains(word) }.len()
+}
+
+// The place in an archive's results is the best sign of what the words mean, so each archive keeps its own order and they take
+// turns. The licence and the size of the first results decide which archive begins. A picture that was offered before takes no
+// turn.
+priv fn take_turns(move lanes: Vec<Vec<Candidate>>, mut seen: Seen, mut order: Vec<Candidate>) {
+    // Archives that are equal in this stay in the order of ARCHIVES.
+    lanes.sort_by_key { list => cost(list[0]) }
+    let at: Vec<u64> = lanes.map { _ => 0 }
+    let left = true
+    while left {
+        left = false
+        for lane in 0..lanes.len() {
+            let taken = false
+            while !taken && at[lane] < lanes[lane].len() {
+                let candidate = lanes[lane][at[lane]]
+                at[lane] += 1
+                if is_new(mut seen, candidate) {
+                    order.push(candidate.clone())
+                    taken = true
+                }
+            }
+            left = left || at[lane] < lanes[lane].len()
+        }
+    }
+}
+
+// A step between two licences weighs as much as 3000 pixels, and more pixels than that count no further. A size that is not
+// known counts as none.
+priv fn cost(candidate: Candidate) -> u64 {
+    let rank: u64 = if licence_of(candidate.licence) is .Some(licence) { licence.rank } else { 9 }
+    (rank + 1) * 3000 - std.num.min(std.num.min(candidate.w, candidate.h), 3000)
+}
+
+// The whole search, then without its last word, then without its last two. Two words always stay.
+pub fn shorter_searches(words: str) -> Vec<str> {
+    let parts = single_spaced(words).split(" ")
+    let list: Vec<str> = []
+    for dropped in 0..3 {
+        if dropped > 0 && parts.len() < dropped + 2 { break }
+        let text = std.text.join(parts.slice(0, parts.len() - dropped), " ")
+        // A quotation that lost its end would ask for something else.
+        list.push(if text.split("\"").len() % 2 == 0 { single_spaced(text.replace("\"", " ")) } else { text })
+    }
+    list
+}
+
+// ---- Asking the archives
+
+priv fn web_failure(error: http.ClientError) -> WebFailed {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Dns { .. } | http.RequestError.Connect { .. } => WebFailed { why: "no connection", offline: true }
+            http.RequestError.Timeout { .. } => WebFailed { why: "no answer in time" }
+            http.RequestError.Insecure | http.RequestError.Downgrade { .. } => WebFailed { why: "the address is not HTTPS" }
+            _ => WebFailed { why: "the connection broke off" }
+        }
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => WebFailed { why: "the file is too large" }
+            _ => WebFailed { why: "the answer could not be read" }
+        }
+    }
+}
+
+// One try: the request and the redirects it leads to, all within the same 12 seconds. Every address on the way has to be HTTPS.
+priv fn one_try(address: str, limit: u64, until: u64, host: str = "", agent: str = ARCHIVE_AGENT) -> http.ClientResponse needs { Web, std.sys.Clock } fails { WebFailed } {
+    let target = address.clone()
+    let end = std.num.min(until, mono_ms() + REQUEST_MS)
+    for _ in 0..MAX_HOPS + 1 {
+        let now = mono_ms()
+        if now >= end { fail WebFailed { why: "no answer in time" } }
+        if !target.starts_with("https://") || (!host.is_empty() && !target.starts_with(host)) { fail WebFailed { why: "the address is not HTTPS" } }
+        let plain = http.ClientRequest.get(target)
+        let left = end - now
+        plain.timeout = http.ClientTimeout { connect_ms: left, headers_ms: left, total_ms: left, idle_ms: left }
+        plain.max_response_bytes = limit
+        // The client writes "User-Agent: blood" into every request by itself, and a header given here is a second one. The API of the
+        // Met answers 400 to two, so it only gets the first. So does the address of update.blood, which is to learn nothing about the caller.
+        let request = if agent.is_empty() || target.starts_with(MET_API) { plain } else { plain.with_header("User-Agent", agent) ?? fail WebFailed { why: "the request could not be made" } }
+        let reply = try { Web.fetch(request)? } catch { error => fail web_failure(error) }
+        if !http.is_redirect(reply.status) { return reply }
+        let place = reply.header("Location") ?? fail WebFailed { why: "a redirect led nowhere" }
+        let base = http.parse_url(target) ?? fail WebFailed { why: "a redirect led nowhere" }
+        target = http.url_text(http.resolve_location(base, place) ?? fail WebFailed { why: "a redirect led nowhere" })
+    }
+    fail WebFailed { why: "too many redirects" }
+}
+
+// How long an archive asks to wait, given in seconds or as a date.
+priv fn asked_to_wait(reply: http.ClientResponse) -> u64 needs { std.sys.Clock } {
+    if reply.retry_after_secs() is .Some(seconds) { return std.num.min(seconds, 86400) * 1000 }
+    let date = http.parse_date(reply.header("Retry-After") ?? "") ?? return 0
+    let at = date.ns / 1000000
+    let now = wall_ms().to_i64()
+    if at > now { (at - now).to_u64() } else { 0 }
+}
+
+// Commons can be too busy to search and say so in a short answer that looks like a success.
+priv fn says_busy(body: [u8]) -> bool { body.len < 4096 && std.bytes.find(body, 0, body.len, b"-too-busy-error\"") < body.len }
+
+// A wait that ends early when the archive has been left behind, because the round waits for every request to come back.
+priv fn pause(ms: u64) -> () needs { std.sys.Clock } {
+    let end = mono_ms() + ms
+    while mono_ms() < end && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(std.num.min(end - mono_ms(), 50).to_i64())) }
+}
+
+// The good answer of an address. Only a busy archive is asked again: 429 and errors of its own server.
+priv fn web_reply(address: str, limit: u64, until: u64) -> http.ClientResponse needs { Web, std.sys.Clock } fails { WebFailed } {
+    let attempt: u64 = 1
+    while !std.tasks.scope_cancelled() {
+        let reply = one_try(address, limit, until)?
+        let busy = says_busy(reply.body)
+        if reply.is_ok() && !busy { return reply }
+        // A busy search counts as 503, which is what it means.
+        let status: u16 = if busy { 503 } else { reply.status }
+        if attempt == TRIES || (status != 429 && status < 500) { fail WebFailed { why: "HTTP $status" } }
+        let wait = std.num.max(250 << (attempt - 1), asked_to_wait(reply))
+        if wait > MAX_WAIT || mono_ms() + wait >= until { fail WebFailed { why: "HTTP $status, with a wait of ${(wait + 999) / 1000} s" } }
+        pause(wait)
+        attempt += 1
+    }
+    fail WebFailed { why: "no answer in time" }
+}
+
+priv fn searched(address: str, until: u64) -> Vec<u8> needs { Web, std.sys.Clock } fails { WebFailed } { web_reply(address, MAX_ANSWER, until)?.body }
+
+// An object of the Met, or why it could not be looked up.
+priv struct Look { found: Option<Candidate> = .None, why: str = "" }
+
+priv fn met_look(number: u64, asked: Vec<str>, until: u64) -> Look needs { Web, std.sys.Clock } {
+    try {
+        Look { found: met_candidate(searched("$MET_API/v1/objects/$number", until)?, asked)? }
+    } catch {
+        // The search still names some objects that are gone. That is no fault of the archive's.
+        WebFailed { why, .. } => Look { why: if why == "HTTP 404" { "" } else { why } }
+        std.json.Bad { .. } => Look { why: "the answer could not be read" }
+    }
+}
+
+// The Met answers a search with numbers only, and takes about two seconds for eight objects. `early` gets what there is after each
+// eight, so that the first of them count when the Met is left behind.
+priv fn met_pictures(words: str, asked: Vec<str>, until: u64, early: |Vec<Candidate>| -> ()) -> Vec<Candidate>
+needs { Web, std.tasks.Tasks, std.sys.Clock } fails { WebFailed, std.json.Bad } {
+    let numbers = met_objects(searched(met_address(words), until)?)?
+    let found: Vec<Candidate> = []
+    let failures: Vec<str> = []
+    let next: u64 = 0
+    while next < numbers.len() {
+        let first = next
+        next = std.num.min(numbers.len(), first + MET_AT_ONCE)
+        let looks = std.tasks.for_n_bounded(next - first, MET_AT_ONCE) { i => met_look(numbers[first + i], asked, until) }
+        for look in looks {
+            if look.found is .Some(candidate) { found.push(candidate.clone()) }
+            if !look.why.is_empty() { failures.push(look.why.clone()) }
+        }
+        early(found)
+    }
+    // An object that fails costs only itself. When they all do, it is the archive that failed.
+    if !failures.is_empty() && failures.len() == numbers.len() { fail WebFailed { why: failures[0].clone() } }
+    found
+}
+
+// What an archive is asked for some words, and which reader knows its answer.
+priv fn pictures_of(way: Way, words: str, search: PhotoSearch, until: u64, thumbs: bool, early: |Vec<Candidate>| -> ()) -> Vec<Candidate>
+needs { Web, std.tasks.Tasks, std.sys.Clock } fails { WebFailed, std.json.Bad } {
+    // A shorter search is still for the picture that all the words describe.
+    let asked = plain_words(search.words)
+    match way {
+        .Commons => commons_candidates(searched(commons_address(words, search.min, thumbs), until)?, search.min)?
+        .Openverse => openverse_candidates(searched(openverse_address(words, search.shape), until)?)?
+        .Met => met_pictures(words, asked, until, early)?
+        .Cleveland => cleveland_candidates(searched(cleveland_address(words), until)?, asked)?
+        .Wellcome => wellcome_candidates(searched(wellcome_address(words), until)?, search.min, asked)?
+        .Nasa => nasa_candidates(searched(nasa_address(words), until)?, asked)?
+    }
+}
+
+// What one archive has for some words. `why` says why it failed.
+priv struct Lane { list: Vec<Candidate> = [], why: str = "", offline: bool = false }
+
+// It reports a failure in its result, so that the other archives are still heard. `early` gets the pictures so far of an archive
+// that answers in parts.
+priv fn ask(way: Way, words: str, search: PhotoSearch, until: u64, thumbs: bool, early: |Vec<Candidate>| -> ()) -> Lane needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let found: Vec<Candidate> = try { pictures_of(way, words, search, until, thumbs, early)? } catch {
+        WebFailed { why, offline } => return Lane { why, offline }
+        std.json.Bad { .. } => return Lane { why: "the answer could not be read" }
+    }
+    Lane { list: found }
+}
+
+// What an archive says in a round, with its place in ARCHIVES. More follows until `last`.
+priv struct Reply { from: u64, lane: Lane, last: bool = true }
+
+priv fn answer(answers: std.sync.Channel<Reply>, from: u64, words: str, search: PhotoSearch, until: u64, thumbs: bool) -> () needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let lane = ask(ARCHIVES[from].way, words, search, until, thumbs) { list => let _ = answers.try_send(Reply { from, lane: Lane { list: list.clone() }, last: false }) }
+    let _ = answers.try_send(Reply { from, lane })
+}
+
+// AVIF keeps its size in an "ispe" box, one for each part of the picture. The largest is the whole.
+priv fn avif_size(bytes: [u8]) -> Option<Size> {
+    let best: Option<Size> = .None
+    let at = std.bytes.find(bytes, 0, bytes.len, b"ispe")
+    while at + 16 <= bytes.len {
+        let found = sized(number(bytes, at + 8, 4, true), number(bytes, at + 12, 4, true))
+        if found is .Some(size) && (best.is_none() || (best is .Some(old) && size.w * size.h > old.w * old.h)) { best = found }
+        at = std.bytes.find(bytes, at + 4, bytes.len, b"ispe")
+    }
+    best
+}
+
+// Fetch a file and look at its bytes, which give its type and its size. A file is what it claims when the bytes are of the type
+// that its host sends with it or that the archive listed: some hosts send WebP, and say so, for an address that ends in .jpg.
+// A host that sends a page of HTML in place of a picture says that too, and it is no picture either way.
+priv fn download(candidate: Candidate, search: PhotoSearch, until: u64) -> (Vec<u8>, Size) needs { Web, std.sys.Clock } fails { WebFailed } {
+    let reply = web_reply(candidate.address, MAX_BODY, until)?
+    let sent = picture_kind(std.text.ascii_lower_str((reply.header("Content-Type") ?? "").split(";")[0].trim()))
+    let bytes = reply.body
+    let kind = picture_type(bytes)
+    if kind.is_empty() || kind == "svg" { fail WebFailed { why: "the file is not a picture that desma takes" } }
+    // Many hosts send a file as bytes of no type. That claims nothing, and for an address that somebody gave there is no list either.
+    let claimed = !sent.is_empty() || !candidate.kind.is_empty() || !candidate.archive.is_empty()
+    if claimed && kind != sent && kind != candidate.kind { fail WebFailed { why: "the file is not the type it claims" } }
+    let size = (if kind == "avif" { avif_size(bytes) } else { picture_size(bytes, kind) }) ?? fail WebFailed { why: "the file has no size" }
+    let (w, h) = (size.w.to_u64(), size.h.to_u64())
+    if std.num.min(w, h) < search.min {
+        fail WebFailed { why: if sizeless(candidate) { "the file has fewer than ${search.min} pixels on the shorter side" } else { "the file is smaller than it was listed" } }
+    }
+    if !has_shape(w, h, search.shape) { fail WebFailed { why: "the file has another shape than it was listed with" } }
+    (bytes, size)
+}
+
+// ---- The credits, kept in credits.json by the address of the picture
+
+priv struct Credit { src: str, json: str }
+
+priv fn kept_credits(root: str) -> Vec<Credit> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow("$root/credits.json", MAX_BODY)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        _ => ?
+    }
+    try {
+        let value = std.json.Cursor.new(bytes.view_of())
+        let whole = raw(value)?.len()
+        let credits: Vec<Credit> = []
+        while value.next_field()? is .Some(entry) { credits.push(Credit { src: entry.key_str()?, json: raw(entry.value)? }) }
+        // The reader stops at the end of the first value. Anything after it would be lost with the next credit.
+        if whole != (bytes.to_str() ?? "").trim().len() { fail std.json.Bad { at: whole, expected: "end of file", found: .Other } }
+        credits
+    } catch {
+        std.json.Bad { .. } => fail Refused { status: 500, message: "credits.json in the state folder is damaged. Repair it, or delete it to go on without the credits so far." }
+    }
+}
+
+priv fn credit_json(photo: Photo) -> str { "{${credit_fields(photo.title, photo.author, photo.licence, photo.licence_url, photo.page, photo.archive)}}" }
+
+// The members that a credit, a found picture and a listed one have in common.
+pub fn credit_fields(title: str, author: str, licence: str, licence_url: str, page: str, archive: str) -> str {
+    "\"title\":${quoted(title)},\"author\":${quoted(author)},\"licence\":${quoted(licence)},\"licenceUrl\":${quoted(licence_url)},\"page\":${quoted(page)},\"archive\":${quoted(archive)}"
+}
+
+priv fn merge_credit(root: str, src: str, json: str) -> () needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let credits = kept_credits(root)?
+    if (credits.any { credit => credit.src == src && credit.json == json }) { return }
+    let lines: Vec<str> = []
+    for credit in credits { if credit.src != src { lines.push("${quoted(credit.src)}:${credit.json}") } }
+    lines.push("${quoted(src)}:$json")
+    durable("$root/credits.json", std.bytes.of_str("{\n${std.text.join(lines, ",\n")}\n}\n"))?
+}
+
+// Read, add and write under a lock, so that two commands at once keep each other's credits. The lock is held for a moment only
+// and ends with its process.
+pub fn keep_credit(root: str, photo: Photo) -> () needs { std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    let end = mono_ms() + 5000
+    while true {
+        let patient = mono_ms() < end
+        let busy = try {
+            std.sys.Fs.with_lock("$root/credits.lock", .ExclusiveNonBlocking) { merge_credit(root, photo.src, credit_json(photo))? }?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } if patient => true
+            _ => ?
+        }
+        if !busy { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+// Give a picture that was made from another the credit of that one. The server calls this for cutout.blood, so it never waits: it
+// says false when another desma holds the lock at that moment.
+pub fn carry_credit(root: str, from: str, to: str) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let credits = kept_credits(root)?
+    let .Some(i) = credits.find_index { credit => credit.src == from } else { return true }
+    let json = credits[i].json.clone()
+    if (credits.any { credit => credit.src == to && credit.json == json }) { return true }
+    try {
+        std.sys.Fs.with_lock("$root/credits.lock", .ExclusiveNonBlocking) { merge_credit(root, to, json)? }?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        _ => ?
+    }
+}
+
+priv fn stated(text: str) -> str { if text.is_empty() { "Not stated" } else { text.clone() } }
+
+// Keep the credit of a picture from an address that somebody gave. The same picture can have a credit already, for example from an
+// archive. What was not said this time stays as it was there.
+pub fn credit_upload(root: str, move photo: Photo, address: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Refused, std.json.Bad, std.sys.IoError } {
+    for credit in kept_credits(root)? {
+        if credit.src != photo.src { continue }
+        let bytes = std.bytes.of_str(credit.json)
+        let old = std.json.Cursor.new(bytes)
+        // The address of a licence belongs to the licence it was kept with.
+        if photo.licence.is_empty() {
+            photo.licence = old.str_or("licence", "")?
+            photo.licence_url = old.str_or("licenceUrl", "")?
+        }
+        if photo.title.is_empty() { photo.title = old.str_or("title", "")? }
+        if photo.author.is_empty() { photo.author = old.str_or("author", "")? }
+        if photo.page.is_empty() { photo.page = old.str_or("page", "")? }
+        photo.archive = old.str_or("archive", "")?
+    }
+    keep_credit(root, Photo { title: stated(photo.title), author: stated(photo.author), licence: stated(photo.licence),
+        page: if photo.page.is_empty() { address.clone() } else { photo.page.clone() },
+        archive: if photo.archive.is_empty() { "Web upload" } else { photo.archive.clone() }, ..photo })?
+}
+
+// ---- The search as a whole
+
+// Store the bytes through the route that takes uploads, which gives the same bytes the same address each time.
+priv fn stored(endpoint: Endpoint, move bytes: Vec<u8>, candidate: Candidate, size: Size, until: u64) -> Photo
+needs { http.Client, std.sys.Clock } fails { Refused, std.json.Bad } {
+    let now = mono_ms()
+    // Bytes that have arrived are stored even when the time is almost up.
+    let left = if until > now + 2000 { until - now } else { 2000 }
+    let reply = accepted(send(endpoint, .Post, "/api/pictures", .Bytes { data: move bytes }, left)?)?
+    let src = std.json.Cursor.new(reply.body).field("src")?.as_str()?
+    Photo { src, w: size.w.to_u64(), h: size.h.to_u64(), title: candidate.title.clone(), author: candidate.author.clone(),
+        licence: candidate.licence.clone(), licence_url: candidate.licence_url.clone(), page: candidate.page.clone(), archive: candidate.archive.clone() }
+}
+
+// The reasons why files were left out, each once with how often it happened.
+priv struct Reasons { list: Vec<(str, u64)> = [] }
+
+priv fn count_reason(mut reasons: Reasons, why: str) {
+    for item in mut reasons.list {
+        if item.0 == why {
+            item.1 += 1
+            return
+        }
+    }
+    reasons.list.push((why.clone(), 1))
+}
+
+priv fn quoted_list(words: Vec<str>) -> str { std.text.join(words.map { text => "\"$text\"" }, ", ") }
+
+// A file that was downloaded, or why it cannot be used.
+priv struct Fetched { file: Option<(Vec<u8>, Size)> = .None, why: str = "" }
+
+priv fn fetched(candidate: Candidate, search: PhotoSearch, until: u64) -> Fetched needs { Web, std.sys.Clock } {
+    try { Fetched { file: .Some(download(candidate, search, until)?) } } catch { WebFailed { why, .. } => Fetched { why } }
+}
+
+// Take candidates in order until there are enough. A file that cannot be used costs nothing but its time. False means that
+// something is wrong on this Mac and no further picture could be stored either.
+priv fn take(root: str, endpoint: Endpoint, search: PhotoSearch, order: Vec<Candidate>, until: u64, mut found: Found, mut reasons: Reasons) -> bool
+needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
+    let next: u64 = 0
+    while next < order.len() && found.photos.len() < search.count && mono_ms() < until {
+        // Never more than are missing, so that no file is downloaded for nothing.
+        let first = next
+        next = std.num.min(order.len(), first + std.num.min(DOWNLOADS, search.count - found.photos.len()))
+        let files = std.tasks.for_n_bounded(next - first, DOWNLOADS) { i => fetched(order[first + i], search, until) }
+        for i in 0..files.len() { if !take_file(root, endpoint, order[first + i], files[i], until, mut found, mut reasons) { return false } }
+    }
+    true
+}
+
+priv fn take_file(root: str, endpoint: Endpoint, candidate: Candidate, fetch: Fetched, until: u64, mut found: Found, mut reasons: Reasons) -> bool
+needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let .Some((bytes, size)) = fetch.file else {
+        count_reason(mut reasons, fetch.why)
+        return true
+    }
+    let photo = try { stored(endpoint, bytes.clone(), candidate, size, until)? } catch {
+        Refused { status, message } => {
+            // The route looks at the bytes too. What it does not take is the file's fault.
+            if status == 413 || status == 415 {
+                count_reason(mut reasons, "the file was not accepted")
+                return true
+            }
+            found.problem = message
+            return false
+        }
+        std.json.Bad { .. } => {
+            found.problem = "desma did not answer. Run desma ensure and try again."
+            return false
+        }
+    }
+    // Two results can turn out to be the same file.
+    let again = found.photos.any { known => known.src == photo.src }
+    if again { return true }
+    let lost = credit_lost(root, photo)
+    found.photos.push(photo)
+    if !lost.is_empty() {
+        found.problem = "The last picture is stored, but its credit is not. $lost"
+        return false
+    }
+    true
+}
+
+// Keep the credit of a picture that is stored by now. What it gives back is why that failed, or nothing.
+priv fn credit_lost(root: str, photo: Photo) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        keep_credit(root, photo)?
+        ""
+    } catch {
+        Refused { message, .. } => message
+        std.sys.IoError { kind, .. } => io_message(kind)
+    }
+}
+
+// What a search remembers from one round of asking to the next. `lanes` has the archives in the order of ARCHIVES.
+priv struct Hunt { lanes: Vec<Lane>, seen: Seen = Seen {}, tried: Vec<str> = [] }
+
+priv fn new_hunt() -> Hunt {
+    let lanes: Vec<Lane> = []
+    for _ in 0..ARCHIVES.len() { lanes.push(Lane {}) }
+    Hunt { lanes }
+}
+
+// How many pictures the answers of this round come to, when each is counted once.
+priv fn offered(hunt: Hunt) -> u64 {
+    let seen = hunt.seen.clone()
+    let count: u64 = 0
+    for lane in hunt.lanes { for candidate in lane.list { if is_new(mut seen, candidate) { count += 1 } } }
+    count
+}
+
+// Ask all archives at once for some words, and give back what is new in the order to take it. When `enough` pictures are there, the
+// rest have PATIENCE_MS left. An archive that is left behind then counts with what it has said, and is asked again in the next round.
+// One that failed is not asked again in the same command. It had its three tries, and its count of requests is short.
+priv fn next_round(mut hunt: Hunt, words: str, search: PhotoSearch, enough: u64, until: u64, thumbs: bool = false) -> Vec<Candidate>
+needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    hunt.tried.push(words.clone())
+    // It has no limit, so that an answer that comes too late waits for nobody.
+    let answers: std.sync.Channel<Reply> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move answers)
+    scope {
+        let token = std.tasks.scope_token()
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..ARCHIVES.len() {
+            hunt.lanes[i].list = []
+            if hunt.lanes[i].why.is_empty() { tasks.push_linear(fork { answer(answers, i, words, search, until, thumbs) }) }
+        }
+        let left = tasks.len()
+        let end: Option<u64> = .None
+        while left > 0 {
+            let reply = if end is .Some(at) {
+                let now = mono_ms()
+                if now >= at { break }
+                match answers.recv_timeout((at - now) * 1000000) { .Ok(answer) => answer, .Err(_) => break }
+            } else {
+                match (try answers.recv()) { .Ok(answer) => answer, .Err(_) => break }
+            }
+            hunt.lanes[reply.from] = Lane { list: reply.lane.list.filter { candidate => usable(candidate, search) }, ..reply.lane }
+            if reply.last { left -= 1 }
+            if end.is_none() && offered(hunt) >= enough { end = .Some(mono_ms() + PATIENCE_MS) }
+        }
+        // This breaks off the requests of those that are left behind, and the scope ends when they have.
+        token.cancel()
+        Vec.drain_with(move tasks) { move task => std.tasks.Task.join_ok(move task) }
+    }
+    ranked(hunt.lanes.map { lane => lane.list.clone() }, search.words, mut hunt.seen)
+}
+
+priv fn nobody_left(hunt: Hunt) -> bool { hunt.lanes.all { lane => !lane.why.is_empty() } }
+
+// What there is to say about a search that gave `have` pictures. One that gave none is refused with the same words.
+priv fn search_notes(hunt: Hunt, reasons: Reasons, search: PhotoSearch, have: u64, whole: bool, until: u64) -> Vec<str> needs { std.sys.Clock } fails { Refused } {
+    if have == 0 && (hunt.lanes.all { lane => lane.offline }) {
+        fail Refused { status: 503, message: "No network here. Run the same command again with permission to use the network." }
+    }
+    let notes: Vec<str> = []
+    // web/photos.js reads these words.
+    for i in 0..ARCHIVES.len() { if !hunt.lanes[i].why.is_empty() { notes.push("${ARCHIVES[i].name} gave nothing: ${hunt.lanes[i].why}.") } }
+    if !reasons.list.is_empty() {
+        notes.push("Files left out: ${std.text.join(reasons.list.map { item => if item.1 == 1 { item.0.clone() } else { "${item.0} (${item.1} times)" } }, "; ")}.")
+    }
+    if mono_ms() >= until && have < search.count { notes.push("The time of ${COMMAND_MS / 1000} seconds was up.") }
+    let shape = if search.shape.is_empty() { "" } else { " ${search.shape}" }
+    let sought = "Tried ${quoted_list(hunt.tried)} for$shape pictures of at least ${search.min} pixels on the shorter side."
+    if have == 0 { fail Refused { status: 404, message: "No open picture was found. $sought ${std.text.join(notes, " ")}".trim() } }
+    if have < search.count && whole { notes.push("Found $have of ${search.count}. $sought") }
+    notes
+}
+
+// Search all archives at once and store up to `count` pictures. When the words give too few, go on with fewer words.
+pub fn find_photos(root: str, endpoint: Endpoint, search: PhotoSearch, until: u64) -> Found
+needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    // Notice damaged credits before anything is downloaded.
+    let _ = kept_credits(root)?
+    let found = Found {}
+    let reasons = Reasons {}
+    let hunt = new_hunt()
+    for words in shorter_searches(search.words) {
+        if nobody_left(hunt) || found.photos.len() >= search.count || mono_ms() >= until { break }
+        let order = next_round(mut hunt, words, search, search.count - found.photos.len(), until)
+        if !take(root, endpoint, search, order, until, mut found, mut reasons) { break }
+    }
+    if found.photos.is_empty() && !found.problem.is_empty() { fail Refused { status: 500, message: found.problem } }
+    found.notes = search_notes(hunt, reasons, search, found.photos.len(), found.problem.is_empty(), until)?
+    found
+}
+
+// The same search without a download, for a person who chooses from small pictures that the page loads itself.
+pub fn list_photos(root: str, search: PhotoSearch, until: u64) -> (Vec<Candidate>, Vec<str>)
+needs { Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    // With damaged credits none of the pictures could be kept.
+    let _ = kept_credits(root)?
+    let list: Vec<Candidate> = []
+    let hunt = new_hunt()
+    let enough = std.num.min(ENOUGH_LISTED, search.count)
+    for words in shorter_searches(search.words) {
+        if nobody_left(hunt) || list.len() >= enough || mono_ms() >= until { break }
+        for candidate in next_round(mut hunt, words, search, enough - list.len(), until, true) { if list.len() < search.count { list.push(candidate.clone()) } }
+    }
+    let notes = search_notes(hunt, Reasons {}, search, list.len(), true, until)?
+    (list, notes)
+}
+
+// Store one picture of a list, with every check that a search makes. `search` is the one that listed it.
+pub fn keep_photo(root: str, endpoint: Endpoint, candidate: Candidate, search: PhotoSearch, until: u64) -> Photo
+needs { Web, http.Client, std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    let _ = kept_credits(root)?
+    let (bytes, size) = try { download(candidate, search, until)? } catch {
+        WebFailed { why, .. } => fail Refused { status: 502, message: "The picture could not be downloaded: $why." }
+    }
+    let photo = try { stored(endpoint, move bytes, candidate, size, until)? } catch {
+        Refused { status, message } => {
+            if status == 413 || status == 415 { fail Refused { status: 502, message: "The picture could not be stored: the file was not accepted." } }
+            fail Refused { status: 500, message }
+        }
+        std.json.Bad { .. } => fail Refused { status: 500, message: "desma did not answer. Run desma ensure and try again." }
+    }
+    let lost = credit_lost(root, photo)
+    if !lost.is_empty() { fail Refused { status: 500, message: "The picture is stored, but its credit is not. $lost" } }
+    photo
+}
+
+pub fn photo_line(photo: Photo) -> str {
+    "{\"src\":${quoted(photo.src)},\"w\":${photo.w},\"h\":${photo.h},\"title\":${quoted(photo.title)},\"author\":${quoted(photo.author)},\"licence\":${quoted(photo.licence)},\"page\":${quoted(photo.page)}}"
+}
+
+// ---- The sheet
+
+// What every element of such a page has beside its place.
+priv const PLAIN: str = "\"r\":0,\"o\":1,\"blend\":\"normal\",\"lock\":false,\"hide\":false,\"group\":null,\"fx\":[]"
+
+// A stored picture as an element of a page, whole and without a frame. cutout.blood shows a cut-out with it.
+pub fn picture_element(id: str, name: str, x: u64, y: u64, w: u64, h: u64, src: str) -> str {
+    "{\"id\":${quoted(id)},\"kind\":\"image\",\"name\":${quoted(name)},\"x\":$x,\"y\":$y,\"w\":$w,\"h\":$h,$PLAIN,\"p\":{\"src\":${quoted(src)},\"fit\":\"contain\",\"zoom\":1,\"px\":0.5,\"py\":0.5,\"radius\":0,\"mask\":\"none\"}}"
+}
+
+// A page in the document's own format with every picture whole in a cell of its own, and its number and size below.
+pub fn sheet_page(photos: Vec<Photo>) -> str {
+    let count = photos.len()
+    let columns: u64 = if count == 1 { 1 } else if count < 5 { 2 } else if count < 10 { 3 } else { 4 }
+    let (width, gap, below): (u64, u64, u64) = (1000, 16, 30)
+    let w = (width - gap * (columns + 1)) / columns
+    let h = w * 5 / 8
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let photo = photos[i]
+        let x = gap + (i % columns) * (w + gap)
+        let y = gap + (i / columns) * (h + below + gap)
+        let n = i + 1
+        parts.push(picture_element("photo-$n", "Photo $n", x, y, w, h, photo.src))
+        // Without a name for the font the words are drawn in the system's own, which is there without a network.
+        parts.push("{\"id\":\"words-$n\",\"kind\":\"text\",\"name\":\"Words $n\",\"x\":$x,\"y\":${y + h},\"w\":$w,\"h\":$below,$PLAIN,\"p\":{\"text\":\"$n · ${photo.w} × ${photo.h}\",\"font\":\"\",\"size\":18,\"weight\":400,\"italic\":false,\"color\":\"#111111\",\"align\":\"left\",\"valign\":\"middle\",\"lead\":1.2,\"track\":0,\"upper\":false,\"fit\":false,\"underline\":false,\"strike\":false,\"list\":\"none\",\"marks\":[]}}")
+    }
+    let rows = (count + columns - 1) / columns
+    "{\"id\":\"photos\",\"name\":\"Photos\",\"w\":$width,\"h\":${gap + rows * (h + below + gap)},\"bg\":\"#808080\",\"els\":[${std.text.join(parts, ",")}]}"
+}
+
+// Have the server draw the sheet. The pictures are stored by now, so a failure here takes nothing from the answer.
+pub fn draw_sheet(endpoint: Endpoint, photos: Vec<Photo>, until: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Refused } {
+    let now = mono_ms()
+    if now >= until { fail Refused { status: 503, message: "The sheet could not be drawn, because the time was up." } }
+    let reply = try { checked(endpoint, .Post, "/api/picture", "{\"page\":${sheet_page(photos)},\"kinds\":{},\"width\":1000}", std.num.min(SHEET_MS, until - now))? } catch {
+        Refused { status, .. } if status == 404 || status == 405 => fail Refused { status, message: "The sheet could not be drawn, because this version of desma cannot draw a page without a design." }
+        Refused { status, message } => fail Refused { status, message: "The sheet could not be drawn. $message" }
+    }
+    if !png(reply.body) { fail Refused { status: 502, message: "The sheet could not be drawn." } }
+    reply.body
+}
+
+// ---- The commands and the tools
+
+// "desma photos". The clock starts before the server is looked for, because a cold start is part of the wait.
+pub fn run_photos(root: str, options: Arguments) -> u8
+needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native } fails { Refused, std.sys.IoError, std.Malformed } {
+    let until = mono_ms() + COMMAND_MS
+    let search = PhotoSearch { words: single_spaced(std.text.join(options.operands, " ")), count: options.count, min: options.min, shape: options.shape.clone() }
+    let endpoint = ensure(root)?
+    let found = find_photos(root, endpoint, search, until)?
+    for photo in found.photos { print_line(photo_line(photo))? }
+    if !options.sheet.is_empty() {
+        try { durable(options.sheet, draw_sheet(endpoint, found.photos, until)?)? } catch {
+            Refused { message, .. } => std.sys.Stdio.eprintln(message.split("\n")[0])
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("The sheet could not be saved (${kind.message()}).")
+        }
+    }
+    for note in found.notes { std.sys.Stdio.eprintln(note) }
+    if found.problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(found.problem)
+    1
+}
+
+// What to look for, from the arguments of the tool or from a request of the page. `usual` is the count when none is given.
+pub fn photo_search(input: std.json.Cursor, usual: u64, most: u64) -> PhotoSearch fails { Refused } {
+    let search = PhotoSearch { words: single_spaced(needed_argument(input, "words")?), count: (input.opt_u64("count") ?? .Some(0)) ?? usual,
+        min: number_argument(input, "min", 1000)?, shape: text_argument(input, "shape")? }
+    if search.words.is_empty() { fail Refused { status: 400, message: "Give words as text." } }
+    if search.count == 0 || search.count > most { fail Refused { status: 400, message: "Give count as a number from 1 to $most." } }
+    if !shape_name(search.shape) { fail Refused { status: 400, message: "Give shape as wide, tall or square." } }
+    search
+}
+
+// The photos tool gives the same lines, then the sheet, then what else there is to know.
+pub fn photo_tool(root: str, endpoint: Endpoint, input: std.json.Cursor, until: u64) -> str
+needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    let search = photo_search(input, 6, MAX_PHOTOS)?
+    let found = find_photos(root, endpoint, search, until)?
+    let content: Vec<str> = [text_item(std.text.join(found.photos.map { photo => photo_line(photo) }, "\n"))]
+    let notes = found.notes.clone()
+    try {
+        content.push("{\"type\":\"image\",\"data\":\"${std.enc.base64_str(draw_sheet(endpoint, found.photos, until)?, .Standard)}\",\"mimeType\":\"image/png\"}")
+    } catch {
+        Refused { message, .. } => notes.push(message)
+    }
+    if !found.problem.is_empty() { notes.push(found.problem.clone()) }
+    if !notes.is_empty() { content.push(text_item(std.text.join(notes, "\n"))) }
+    std.text.join(content, ",")
+}
+
+// The stored pictures that a design draws, in the order of the document and each once.
+pub fn pictures_in(design: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let at = design.find("/pictures/") ?? design.len()
+    while at < design.len() {
+        let start = at + 10
+        let end = start
+        while end < design.len() && (design.byte(end) == '.' || (design.byte(end) >= 'a' && design.byte(end) <= 'z') || (design.byte(end) >= '0' && design.byte(end) <= '9')) { end += 1 }
+        let src = design[at..end]
+        if picture_name(design[start..end]) && !list.contains(src) { list.push(src.clone()) }
+        at = design.find_from("/pictures/", start) ?? design.len()
+    }
+    list
+}
+
+priv fn credit_line(credit: std.json.Cursor) -> str {
+    let author = text_in(credit, "author")
+    let by = if author.is_empty() { "" } else { " by $author" }
+    let url = text_in(credit, "licenceUrl")
+    let deed = if url.is_empty() { "" } else { " ($url)" }
+    "\"${text_in(credit, "title")}\"$by, ${text_in(credit, "licence")}$deed, ${text_in(credit, "archive")}: ${text_in(credit, "page")}"
+}
+
+// The credits of the pictures from the archives that a design uses, in its order and each once.
+priv fn credits_in(root: str, design: str) -> Vec<Credit> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let credits = kept_credits(root)?
+    let used: Vec<Credit> = []
+    for src in pictures_in(design) {
+        for credit in credits { if credit.src == src { used.push(credit.clone()) } }
+    }
+    used
+}
+
+// One line for each of them, ready to paste.
+pub fn credits_text(root: str, endpoint: Endpoint, query: str) -> str needs { http.Client, std.sys.Fs } fails { Refused, std.json.Bad, std.sys.IoError } {
+    let lines: Vec<str> = []
+    for credit in credits_in(root, design_json(endpoint, query, "")?)? {
+        let bytes = std.bytes.of_str(credit.json)
+        lines.push(credit_line(std.json.Cursor.new(bytes)))
+    }
+    if lines.is_empty() { "No picture in this design has a credit." } else { std.text.join(lines, "\n") }
+}
+
+// The same for the page, with the line beside the parts it is made of.
+pub fn design_credits(root: str, design: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let list: Vec<str> = []
+    for credit in credits_in(root, design)? {
+        let bytes = std.bytes.of_str(credit.json)
+        let value = std.json.Cursor.new(bytes)
+        let fields = credit_fields(text_in(value, "title"), text_in(value, "author"), text_in(value, "licence"), text_in(value, "licenceUrl"), text_in(value, "page"), text_in(value, "archive"))
+        list.push("{\"src\":${quoted(credit.src)},$fields,\"line\":${quoted(credit_line(value))}}")
+    }
+    "{\"credits\":[${std.text.join(list, ",")}]}"
+}
+
+// A direct upload uses the archive client's URL, redirect, size and picture checks without a search or a licence filter.
+pub fn upload_download(address: str) -> (Vec<u8>, Option<Size>) needs { Web, std.sys.Clock } fails { Refused } {
+    let candidate = Candidate { address: address.clone(), archive: "", file: "", kind: "", title: "", author: "", licence: "", licence_url: "", page: "", w: 0, h: 0 }
+    try {
+        let (bytes, size) = download(candidate, PhotoSearch { words: "", min: 1 }, mono_ms() + COMMAND_MS)?
+        (move bytes, .Some(size))
+    } catch {
+        WebFailed { why } => fail Refused { status: 400, message: "Could not upload the picture: $why." }
+    }
+}

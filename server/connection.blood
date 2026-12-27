@@ -1,0 +1,216 @@
+// Records clients for guide, MCP and design links, and lists or opens their apps for routes.blood.
+namespace server
+
+@derive(std.Json)
+pub struct ClientRegistration {
+    pub name: str
+    pub version: str
+    pub at: u64
+    pub app: str = ""
+}
+
+// The path stays in private state. The browser gets the file ID and the app's public names.
+@derive(std.Json)
+priv struct ConnectedClient {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub at: u64
+    pub app: str
+    pub bundle: str
+}
+
+priv fn client_record(path: str) -> Option<ClientRegistration> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 8192) else { return .None }
+    (try std.json.decode_bytes<ClientRegistration>(bytes.view_of())).ok()
+}
+
+// Use the full name and path so apps in different folders and names with the same slug get distinct records.
+priv fn client_id(name: str, app: str) -> str {
+    let digest = session_digest("client", "${quoted(name)}:$app")
+    "${slug(name, 53, "client")}--${digest[0..16]}"
+}
+
+// A session can carry an override, so check the path before keeping it and again before using it.
+priv fn client_app(path: str) -> bool needs { std.sys.Fs } {
+    path.starts_with("/") && path.ends_with(".app") && !path.split("/").contains("..")
+        && !path.contains("\0") && regular("$path/Contents/Info.plist")
+}
+
+priv fn client_records(root: str) -> Vec<(str, ClientRegistration)> needs { std.sys.Fs } {
+    let clients: Vec<(str, ClientRegistration)> = []
+    if !directory("$root/clients") { return clients }
+    if (try std.sys.Fs.list("$root/clients")) is .Ok(entries) {
+        for entry in entries {
+            if entry.kind != .File || !entry.name.ends_with(".json") { continue }
+            let id = entry.name[0..entry.name.len() - 5]
+            if valid_id(id) && client_record("$root/clients/${entry.name}") is .Some(item) {
+                clients.push((id.clone(), move item))
+            }
+        }
+    }
+    clients
+}
+
+pub fn register_client(root: str, info: ClientRegistration) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let app = if client_app(info.app) { info.app.clone() } else { "" }
+    if info.name.is_empty() && app.is_empty() { return false }
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(root) ?? ".")?
+        private_directory(root)?
+        private_directory("$root/clients")?
+        // Guide and initialize write from their own processes. Serialize upgrades with those writes and the server's.
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/clients/.lock"), .ReadWriteCreateNoFollow, 0o600)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if std.sys.Fs.stat_fd(lock)?.kind != .File { return false }
+        std.sys.Fs.lock(lock, .Exclusive)?
+        let legacy = "$root/clients/${slug(info.name, 72, "client")}.json"
+        let unknown = "$root/clients/${client_id(info.name, "")}.json"
+        let path = "$root/clients/${client_id(info.name, app)}.json"
+        let now = wall_ms()
+        // A caller that cannot see an app must not bring back the record that an earlier caller upgraded.
+        if app.is_empty() && (client_records(root).any { pair => pair.1.name == info.name && !pair.1.app.is_empty() }) {
+            return true
+        }
+        let prior: Option<ClientRegistration> = if client_record(path) is .Some(item) { .Some(item) }
+            else if app.is_empty() { client_record(legacy) } else { .None }
+        if !(prior is .Some(item) && item.name == info.name && item.app == app && (item.at >= now || now - item.at <= 86400000)) {
+            let updated = ClientRegistration { name: info.name.clone(), version: info.version.clone(), at: now, app: app.clone() }
+            durable(path, std.bytes.of_str(std.json.encode(updated)))?
+        } else if app.is_empty() { return true }
+        // Leave legacy data in place until its replacement is durable, and never remove another name's old slug.
+        for old in [legacy, unknown] {
+            if old != path && client_record(old) is .Some(item) && item.name == info.name && item.app.is_empty() {
+                let _ = try std.sys.Fs.remove(old)
+            }
+        }
+    }
+    saved.is_some()
+}
+
+// Remember successful app registrations for this server's lifetime, even if an older server made the link.
+pub fn register_link_client(mut s: Server, who: Session, made: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let name = registration_name(who)
+    if name.is_empty() || (!made && who.app.is_empty()) { return }
+    let key = "${quoted(name)}:${who.app}"
+    if !made && s.client_apps.contains(key) { return }
+    let app = if client_app(who.app) { who.app.clone() } else { "" }
+    if !made && app.is_empty() { return }
+    if register_client(s.root, ClientRegistration { name, version: "", at: 0, app: app.clone() }) && !app.is_empty() {
+        s.client_apps.insert(key, true)
+    }
+}
+
+// The whole path of an app on this Mac, or nothing.
+priv fn installed_app(home: str, name: str) -> str needs { std.sys.Fs } {
+    for app in ["/Applications/$name.app", "$home/Applications/$name.app"] {
+        if directory(app) { return app.clone() }
+    }
+    ""
+}
+
+// Finder's environment has only the system PATH. Look where installers normally put commands.
+priv fn command_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = ["$home/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "$home/.bun/bin", "$home/.volta/bin", "$home/.cargo/bin", "/usr/bin", "/bin"]
+    let node = "$home/.nvm/versions/node"
+    if (try std.sys.Fs.list(node)) is .Ok(entries) {
+        for entry in entries { if entry.name.starts_with("v") { folders.push("$node/${entry.name}/bin") } }
+    }
+    folders
+}
+
+priv fn installed_command(folders: Vec<str>, name: str) -> bool needs { std.sys.Fs } {
+    for folder in folders {
+        if (try std.sys.Fs.resolve("$folder/$name")) is .Ok(path) && (try std.sys.Fs.stat(path)) is .Ok(info)
+            && info.kind == .File && (info.mode.to_u32() & 0o111) != 0 { return true }
+    }
+    false
+}
+
+// Where the app keeps the parts of the extension that are not its own files, or nothing.
+priv fn extension_parts() -> str needs { std.sys.Fs, std.sys.Env, Native } {
+    let app = mac_app()
+    let parts = "$app/Contents/Resources/extension"
+    if !app.is_empty() && regular("$parts/manifest.json") { parts } else { "" }
+}
+
+// Pack the extension for the Claude app: a zip with the manifest, the icon, and under server/ a copy of desma, its scripts and the
+// pages. A finished one in the app would be a second copy of all that, for the few who press the button. zip follows the links.
+priv fn pack_extension(root: str, parts: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Native } fails { Refused, std.sys.IoError } {
+    let folder = "$root/extension"
+    let app = mac_app()
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    std.sys.Fs.create_dir_mode("$folder/server", 0o700)?
+    for (name, from) in [("manifest.json", "$parts/manifest.json"), ("icon.png", "$parts/icon.png"), ("server/desma", "$parts/desma"),
+        ("server/desma-bin", "$app/Contents/MacOS/desma"), ("server/host.js", "$app/Contents/Resources/host.js"),
+        ("server/kithost.js", "$app/Contents/Resources/kithost.js"), ("server/web", "$app/Contents/Resources/web"),
+        // The copy of desma takes the licences of what is compiled into it along.
+        ("server/Licences", "$app/Contents/Resources/Licences")] {
+        std.sys.Fs.symlink(from, "$folder/$name")?
+    }
+    let result = std.sys.run_bytes(std.sys.Command { program: "/usr/bin/zip", args: ["-q", "-r", "Desma.mcpb", "manifest.json", "icon.png", "server"], cwd: folder.clone(),
+        stdout: .Capture, stderr: .Capture, timeout_ns: 10000000000 }, 65536)?
+    if !(result.status is .Code { code: 0 }) { fail Refused { status: 500, message: "The extension could not be packed. Look at the free space on this Mac." } }
+    "$folder/Desma.mcpb"
+}
+
+pub fn connection_info(root: str) -> str needs { std.sys.Fs, std.sys.Env, Native } fails { Refused } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let records = client_records(root)
+    let named_apps: Map<str, bool> = Map.new()
+    let names_with_apps: Map<str, bool> = Map.new()
+    for (_, item) in records {
+        if !item.name.is_empty() && !item.app.is_empty() {
+            named_apps.insert(item.app.clone(), true)
+            names_with_apps.insert(item.name.clone(), true)
+        }
+    }
+    let clients: Vec<ConnectedClient> = []
+    for (id, item) in records {
+        if item.name.is_empty() && named_apps.contains(item.app) { continue }
+        if item.app.is_empty() && names_with_apps.contains(item.name) { continue }
+        let found = client_app(item.app)
+        let folder = if found { std.path.file_name(item.app) ?? "" } else { "" }
+        let app = if folder.len() >= 4 { folder[0..folder.len() - 4].clone() } else { "" }
+        clients.push(ConnectedClient { id: id.clone(), name: item.name.clone(), version: item.version.clone(), at: item.at,
+            app, bundle: if found { bundle_id(item.app) } else { "" } })
+    }
+    clients.sort_by { a, b => b.at.cmp(a.at) }
+    // `desktop` is the Claude app and `code` is Claude Code. Cursor and Codex come as an app, a command or both.
+    let desktop = !installed_app(home, "Claude").is_empty()
+    let folders = command_folders(home)
+    let cursor = !installed_app(home, "Cursor").is_empty() || installed_command(folders, "cursor")
+    let codex = !installed_app(home, "Codex").is_empty() || installed_command(folders, "codex")
+    let extension = !extension_parts().is_empty()
+    "{\"clients\":${std.json.encode(clients)},\"desktop\":$desktop,\"code\":${installed_command(folders, "claude")},\"cursor\":$cursor,\"codex\":$codex,\"command\":${quoted(executable()?)},\"extension\":$extension}"
+}
+
+pub fn open_client(root: str, id: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let found: Option<ClientRegistration> = if valid_id(id) && directory("$root/clients") {
+        client_record("$root/clients/$id.json")
+    } else { .None }
+    let .Some(item) = found else {
+        fail Refused { status: 404, message: "That agent is missing. Run desma guide in the agent to connect it." }
+    }
+    if !client_app(item.app) {
+        fail Refused { status: 404, message: "This agent's app is no longer available. Run desma guide in the agent to connect it again." }
+    }
+    let opener = std.sys.Env.var_non_empty("DESMA_OPEN") ?? "/usr/bin/open"
+    // Only the ID comes from the request. Pass the checked path as one argument so quotes and spaces stay part of it.
+    let result = std.sys.run_bytes(std.sys.Command { program: opener, args: ["-a", item.app], cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 3000000000 }, 65536)?
+    if !(result.status is .Code { code: 0 }) { fail Refused { status: 500, message: "The agent's app could not open." } }
+}
+
+pub fn open_extension(root: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, Native } fails { Refused, std.sys.IoError } {
+    let desktop = installed_app(std.sys.Env.var("HOME") ?? "", "Claude")
+    let parts = extension_parts()
+    if desktop.is_empty() || parts.is_empty() { fail Refused { status: 404, message: "The Claude app or the Desma extension is missing." } }
+    let file = pack_extension(root, parts)?
+    let opener = std.sys.Env.var_non_empty("DESMA_OPEN") ?? "/usr/bin/open"
+    // All arguments come from installed paths. The Claude app decides whether to show the install sheet.
+    let result = std.sys.run_bytes(std.sys.Command { program: opener, args: ["-a", desktop, file], cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 3000000000 }, 65536)?
+    if !(result.status is .Code { code: 0 }) { fail Refused { status: 500, message: "The Claude app could not open the extension." } }
+}

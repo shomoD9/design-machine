@@ -1,0 +1,142 @@
+// Finds out once a day whether there is a newer Desma. process.blood calls update_tick on the turns of its loop while a Home
+// window is open, routes.blood answers GET /api/update with update_text, and main.blood runs the hidden update worker. The worker
+// only asks. The server keeps the last answer in <state>/update.json. update_tests.blood has the tests.
+//
+// No desma command asks or prints anything about this, and nothing goes to the server's log. DESMA_NO_UPDATE turns it off.
+namespace server
+
+const UPDATE_HOST: str = "https://statemachines.app/"
+const UPDATE_FILE: str = "https://statemachines.app/desma/version.json"
+// Where a person gets the new version. It is fixed here, so that no answer can lead anywhere else.
+const UPDATE_PAGE: str = "https://statemachines.app/desma"
+const UPDATE_DAY: u64 = 86400000
+const UPDATE_RETRY: u64 = 3600000
+// Home draws its designs first. Nothing about an update is worth a frame of that.
+const UPDATE_WAIT: u64 = 3000
+const UPDATE_LIMIT: u64 = 15000
+// {"version":"X.Y.Z"} is far below this, and a page that stands in for it is above it.
+const UPDATE_BYTES: u64 = 1024
+
+// `asked` is the wall clock in milliseconds. `latest` stays through failures, so one bad day does not forget a known version.
+@derive(std.Json)
+pub struct UpdateNote { pub latest: str = "", pub asked: u64 = 0, pub failed: bool = false }
+
+pub struct UpdateJob { pub child: std.sys.IoChild, pub bytes: std.bytes.Bytes = std.bytes.Bytes.new(), pub until: u64 }
+
+// X.Y.Z in digits. The length keeps each number inside the 64 bits that newer() compares.
+pub fn release_number(text: str) -> bool {
+    if text.len() > 20 { return false }
+    let parts = text.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() { if part.byte(i) < '0' || part.byte(i) > '9' { return false } }
+    }
+    true
+}
+
+// ---- The server's side
+
+// A missing or broken file means that nobody has asked yet. It is read when Home first needs it, so the start does not wait for it.
+priv fn update_note(mut s: Server) -> UpdateNote needs { std.sys.Fs } {
+    if s.update_note is .Some(known) { return known.clone() }
+    let note = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${s.root}/update.json", 4096)?
+        std.json.decode_bytes<UpdateNote>(bytes.view_of())?
+    } catch { _ => UpdateNote {} }
+    if !release_number(note.latest) { note.latest = "" }
+    s.update_note = .Some(note.clone())
+    note
+}
+
+// The copy in memory counts when the file cannot be written, so a full disk does not lead to more requests.
+priv fn keep_update(mut s: Server, note: UpdateNote) needs { std.sys.Fs } {
+    s.update_note = .Some(note.clone())
+    let _ = try unsynced("${s.root}/update.json", std.bytes.of_str(std.json.encode(note)))
+}
+
+// A time in the future comes from a clock that was wrong and has been set since.
+pub fn update_due(note: UpdateNote, now: u64) -> bool {
+    note.asked == 0 || now < note.asked || now - note.asked >= if note.failed { UPDATE_RETRY } else { UPDATE_DAY }
+}
+
+pub fn update_text(mut s: Server) -> str needs { std.sys.Fs } {
+    let latest = if s.update_off { "" } else { update_note(mut s).latest }
+    // The version of this program can have caught up with the kept answer since.
+    let shown = if !latest.is_empty() && newer(latest, VERSION) { quoted(latest) } else { "null" }
+    "{\"version\":${quoted(VERSION)},\"latest\":$shown,\"address\":${quoted(UPDATE_PAGE)}}"
+}
+
+priv fn start_update(s: Server) -> std.sys.IoChild needs { std.sys.Process, Native } fails { Refused, std.sys.IoError } {
+    // Tests put a program of their own in its place, as they do for the font worker.
+    let program = if s.update_worker.is_empty() { executable()? } else { s.update_worker.clone() }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(std.sys.Command { program, args: ["update-worker"], cwd: s.root.clone(), env: .None,
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, options)?
+    child.close_stdin()
+    move child
+}
+
+// The version it printed, an empty text for no answer, or None while it is still at work.
+priv fn read_update(mut job: UpdateJob) -> Option<str> needs { std.sys.Process } {
+    let ended = job.child.try_wait() ?? .None
+    let ignored = std.bytes.Bytes.new()
+    for _ in 0..16u64 { if (job.child.read_stderr_within(mut ignored, 0) ?? 0) == 0 { break } }
+    for _ in 0..16u64 {
+        if (job.child.read_stdout_within(mut job.bytes, 0) ?? 0) == 0 { break }
+        if job.bytes.len() > UPDATE_BYTES { return .Some("") }
+    }
+    let .Some(status) = move ended else { return .None }
+    if !(status is .Code { code: 0 }) { return .Some("") }
+    let said = std.text.from_utf8_slice(job.bytes.view_of()) ?? ""
+    .Some(if release_number(said.trim()) { said.trim().clone() } else { "" })
+}
+
+pub fn update_tick(mut s: Server) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    if !s.update_jobs.is_empty() {
+        let said = read_update(mut s.update_jobs[0])
+        if said.is_none() && s.now < s.update_jobs[0].until { return }
+        let job = s.update_jobs.remove(0) catch { std.NotFound { .. } => return }
+        let UpdateJob { child, .. } = move job
+        child.abort()
+        let latest = said ?? ""
+        // The failure was written down when the question went out.
+        if !latest.is_empty() { keep_update(mut s, UpdateNote { latest, asked: wall_ms() }) }
+        return
+    }
+    if s.update_off || s.homes.is_empty() { return }
+    if s.update_from == 0 { s.update_from = s.now + UPDATE_WAIT }
+    if s.now < s.update_from { return }
+    let note = update_note(mut s)
+    let now = wall_ms()
+    if !update_due(note, now) { return }
+    // Count it as failed until there is an answer. A server that is stopped or killed meanwhile then waits an hour too.
+    note.asked = now
+    note.failed = true
+    keep_update(mut s, note)
+    let started: Option<std.sys.IoChild> = try start_update(s)
+    let .Some(child) = move started else { return }
+    s.update_jobs.push(UpdateJob { child: move child, until: s.now + UPDATE_LIMIT })
+}
+
+// ---- The worker's side
+
+pub fn update_answer(bytes: [u8]) -> str {
+    let version = try { std.json.Cursor.new(bytes).field("version")?.as_str()? } catch { _ => "" }
+    if release_number(version) { version } else { "" }
+}
+
+// An ordinary GET of one fixed address. It has no parameter and none of our own headers, so it tells nothing about this Mac.
+priv fn fetch_update(until: u64) -> str needs { Web, std.sys.Clock } fails { WebFailed } {
+    let reply = one_try(UPDATE_FILE, UPDATE_BYTES, until, UPDATE_HOST, "")?
+    if reply.status == 200 { update_answer(reply.body.view_of()) } else { "" }
+}
+
+// Prints the version, or ends with 1 without a word.
+pub fn run_update() -> u8 needs { Web, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let version = try { fetch_update(mono_ms() + UPDATE_LIMIT)? } catch { _ => "" }
+    if version.is_empty() { return 1 }
+    print_line(version)?
+    0
+}

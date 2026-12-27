@@ -1,0 +1,706 @@
+// Applies desma's HTTP policy and dispatches local editor and command-line requests from the reactor in process.blood.
+namespace server
+
+pub const HEADERS: str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+pub const QUEUE_LIMIT: u64 = 8 * 1024 * 1024
+// Uploads share the app's address. Opened on their own they get no scripts, no requests and no access to its session.
+pub const UPLOAD_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+
+pub fn address(port: u16) -> str { "http://127.0.0.1:$port" }
+
+// Always compare all 64 bytes of a candidate with the correct length.
+priv fn same_token(candidate: str, token: str) -> bool {
+    if candidate.len() != 64 || token.len() != 64 { return false }
+    let different: u8 = 0
+    for i in 0..64u64 { different |= candidate.byte(i) ^ token.byte(i) }
+    different == 0
+}
+
+priv fn request_header(head: http.RequestHead, rx: [u8], name: str) -> Option<str> {
+    http.request_header(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, name)
+}
+
+// The CLI has the token from server.json. A browser session uses its HttpOnly cookie.
+priv fn has_bearer(token: str, head: http.RequestHead, rx: [u8]) -> bool {
+    let auth = request_header(head, rx, "Authorization") ?? ""
+    auth.starts_with("Bearer ") && same_token(auth[7..auth.len()], token)
+}
+
+// Check the raw authority before inspecting either token or routing any request.
+pub fn authorize(port: u16, token: str, head: http.RequestHead, rx: [u8]) -> () fails { Refused } {
+    let host = request_header(head, rx, "Host") ?? ""
+    if host != "127.0.0.1:$port" && host != "localhost:$port" {
+        fail Refused { status: 403, message: "Connect to desma on this Mac's loopback address." }
+    }
+    let path = http.path(rx, head)
+    if head.method == .Get && (path == "/enter" || path == "/api/hello") { return }
+    let cookie = request_header(head, rx, "Cookie") ?? ""
+    let bearer_ok = has_bearer(token, head, rx)
+    let cookie_ok = same_token(http.Cookie.get(cookie, "desma") ?? "", token)
+    if !bearer_ok && !cookie_ok { fail Refused { status: 401, message: "Run desma link to open a fresh session." } }
+    // An invalid UTF-8 Origin is still present and fails the equality check.
+    if head.method != .Get && head.method != .Head && (try http.header(rx, head, "Origin")).is_ok() {
+        let origin = request_header(head, rx, "Origin") ?? ""
+        if origin != address(port) { fail Refused { status: 403, message: "Send changes from the Desma address." } }
+    }
+}
+
+pub fn response(status: u16, text: str) -> http.Response {
+    http.Response.text(status, text.clone()).with_content_type("application/json")
+}
+
+pub fn error_reply(status: u16, message: str) -> http.Response {
+    response(status, "{\"error\":${quoted(message)}}")
+}
+
+pub fn write_reply(mut tx: std.bytes.Bytes, move reply: http.Response, date: [u8], close: bool, head: bool = false) {
+    reply.headers = "$HEADERS${reply.headers}"
+    http.write_response(mut tx, move reply, date, close, if head { .HeadOnly } else { .Full })
+}
+
+pub fn stream_head(mut tx: std.bytes.Bytes, date: [u8], media: str) {
+    let writer = http.begin_response(mut tx, 200, date)
+    writer.header_lines(mut tx, HEADERS)
+    let _ = writer.header(mut tx, "Content-Type", media)
+    let _ = writer.header(mut tx, "Cache-Control", "no-cache")
+    let _ = writer.header(mut tx, "Connection", "close")
+    writer.finish_headers(mut tx)
+}
+
+pub fn stream_action(heartbeat: u64 = 0, limit: u64 = QUEUE_LIMIT) -> http.StreamAction {
+    .StartSse { config: http.SseConfig { max_queue_bytes: limit, heartbeat_ms: heartbeat } }
+}
+
+// Make an address that lets one browser in, once, within a minute. `to` is the page it leads to. Only this server writes that,
+// so the address can never lead anywhere else.
+pub fn one_time(mut s: Server, to: str) -> str needs { std.sys.Random } fails { Refused } {
+    let code = entry_code(mut s, to)?
+    "${address(s.port)}/enter?code=$code"
+}
+
+// A renderer also keeps its code so it can withdraw it if the process retires before using it.
+pub fn entry_code(mut s: Server, to: str) -> str needs { std.sys.Random } fails { Refused } {
+    if s.codes.len() >= 1024 { fail Refused { status: 429, message: "Wait a minute before making another link." } }
+    let code = random_hex(32)?
+    s.codes.insert(code.clone(), Entry { until: s.now + 60000, to: to.clone() })
+    code
+}
+
+// Query values are decoded for page names. File path components never use this helper.
+priv fn query_value(query: str, key: str) -> str fails { std.Malformed } {
+    for part in query.split("&") {
+        let prefix = "$key="
+        if part.starts_with(prefix) {
+            let text = ""
+            std.url.decode_component(part[prefix.len()..part.len()], mut text)?
+            return text
+        }
+    }
+    ""
+}
+
+// Hold the connection open with an interim head. The final status depends on how the drawing or the search goes.
+priv fn hold(mut tx: std.bytes.Bytes) { tx.push_str("HTTP/1.1 103 Early Hints\r\n${HEADERS}\r\n") }
+
+// Where a design or a brand is shown. A template is a page to start from and is shown nowhere by itself.
+priv fn page_of(id: str) -> str fails { Refused } {
+    match type_of(id) {
+        "brand" => "/brand?id=$id"
+        "template" => fail Refused { status: 400, message: "Give a design or a brand. A template is opened by starting a design from it." }
+        _ => if id.is_empty() { "/" } else { "/edit?design=$id" }
+    }
+}
+
+priv fn static_reply(s: Server, path: str, etag: str, entry: bool = false) -> http.Response needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let leaf = if path == "/" { "home.html" } else if path == "/edit" { "index.html" } else if path == "/brand" { "brand.html" } else { path[1..path.len()].clone() }
+    let parts = leaf.split("/")
+    let name = parts[parts.len() - 1]
+    let filename = name.split(".")
+    let media = if name == "DepartureMono-Regular.otf" { "font/otf" }
+        else if leaf == "font-axes.json" { "application/json" }
+        else if filename.len() == 2 && valid_id(filename[0]) { media_type(filename[1]) } else { "" }
+    if media.is_empty() || (parts.len() != 1 && !(parts.len() == 2 && parts[0] == "fonts"))
+        || (parts.len() == 2 && !directory("${s.web}/fonts")) || !regular("${s.web}/$leaf") {
+        fail Refused { status: 404, message: "That editor file is missing. Open Desma from desma link." }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${s.web}/$leaf", MAX_BODY)?
+    if entry {
+        return http.Response.bytes(200, bytes.into_vec()).with_content_type(media).with_header("Cache-Control", "no-store")
+            .with_header("Content-Security-Policy", "frame-ancestors 'none'")
+    }
+    let tag = quoted(std.enc.hex_str(std.crypto.sha256(bytes.view_of())))
+    let reply = if tag == etag { http.Response.empty(304) } else {
+        http.Response.bytes(200, bytes.into_vec()).with_content_type(media)
+    }
+    let reply = reply.with_header("Cache-Control", "no-cache").with_header("ETag", tag)
+    // Home can embed its editor. The other HTML pages keep their existing policy.
+    if media.starts_with("text/html") { return reply.with_header("Content-Security-Policy", if path == "/edit" { "frame-ancestors 'self'" } else { "frame-ancestors 'none'" }) }
+    reply
+}
+
+priv fn upload(mut s: Server, bytes: [u8]) -> http.Response needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let extension = picture_type(bytes)
+    if extension.is_empty() { fail Refused { status: 415, message: "Upload a PNG, JPEG, WebP, GIF, AVIF or SVG picture." } }
+    let hash = std.crypto.sha256(bytes)
+    let leaf = "${std.enc.hex_str(hash[0..16])}.$extension"
+    let path = "${s.root}/pictures/$leaf"
+    if !regular(path) { durable(path, bytes)? }
+    response(201, "{\"src\":\"/pictures/$leaf\"}")
+}
+
+priv fn picture_file(s: Server, file: str) -> http.Response needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if !picture_name(file) || !regular("${s.root}/pictures/$file") {
+        fail Refused { status: 404, message: "That picture is missing. Upload it again." }
+    }
+    let extension = file.split(".")[1]
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${s.root}/pictures/$file", MAX_BODY)?
+    http.Response.bytes(200, bytes.into_vec()).with_content_type(media_type(extension))
+        .with_header("Cache-Control", "public, max-age=31536000, immutable")
+        .with_header("Content-Security-Policy", UPLOAD_POLICY)
+}
+
+// Keep any other file for a brand. Its name chooses the extension, and the address comes from its bytes.
+priv fn upload_file(mut s: Server, given: str, bytes: [u8]) -> http.Response needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let name = leaf_name(given)
+    if name.trim().is_empty() || name.len() > 255 { fail Refused { status: 400, message: "Give the file a name of 1 to 255 bytes." } }
+    let extension = file_extension(name)
+    let hash = std.crypto.sha256(bytes)
+    let leaf = "${std.enc.hex_str(hash[0..16])}.$extension"
+    let path = "${s.root}/files/$leaf"
+    if !regular(path) { durable(path, bytes)? }
+    response(201, "{\"src\":\"/files/$leaf\",\"file\":${quoted(name)},\"mime\":${quoted(file_type(extension))},\"size\":${bytes.len}}")
+}
+
+priv fn stored_file(s: Server, file: str) -> http.Response needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if !stored_name(file) || !regular("${s.root}/files/$file") {
+        fail Refused { status: 404, message: "That file is missing. Upload it again." }
+    }
+    let media = file_type(file.split(".")[1])
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${s.root}/files/$file", MAX_BODY)?
+    let reply = http.Response.bytes(200, bytes.into_vec()).with_content_type(media)
+        .with_header("Cache-Control", "public, max-age=31536000, immutable")
+        .with_header("Content-Security-Policy", UPLOAD_POLICY)
+    // Pictures and fonts are drawn by the page. A browser saves everything else instead of opening it.
+    if media.starts_with("image/") || media.starts_with("font/") { return reply }
+    reply.with_header("Content-Disposition", "attachment")
+}
+
+priv fn require_method(ok: bool) -> () fails { Refused } {
+    if !ok { fail Refused { status: 405, message: "Use the documented method for this desma route." } }
+}
+
+// Serve either the live replica or a freshly opened disk record. A mutating request and
+// its ensuing broadcasts all run within this reactor turn.
+priv fn design_route(mut s: Server, id: str, action: str, verb: http.Method, query: str,
+    body: [u8], who: Session, conn: http.ConnId, date: [u8], mut tx: std.bytes.Bytes) -> Option<http.Response>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Native } fails { Refused, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let get = verb == .Get || verb == .Head
+    open_design(mut s, id)?
+    let value = std.json.Cursor.new(body)
+    let folder = design_dir(s.root, id)
+    if !who.key.is_empty() && action != "live" && action != "unlink" && action != "thumb" && action != "wait" && action != "touch" {
+        begin_link(mut s, id, who, conn, false)?
+    }
+    match action {
+        "" => {
+            if get { return .Some(response(200, design_js("state", [id.clone()])?)) }
+            require_method(verb == .Delete)?
+            let removed = "${s.root}/removed/$id"
+            if std.sys.Fs.exists(removed)? { fail Refused { status: 409, message: "Restore the earlier removed design before deleting this one." } }
+            save_design(mut s, id)?
+            std.sys.Fs.rename(folder, removed)?
+            let _ = try std.sys.Fs.remove("$removed/links.json")
+            let _ = try std.sys.Fs.remove("$removed/waited.json")
+            let _ = try std.sys.Fs.remove("$removed/unlinked-waits.json")
+            let _ = s.links.remove(id)
+            changed_comments(mut s, id)
+            let _ = design_js("close", [id.clone()])?
+            let _ = s.designs.remove(id)
+            let windows = s.windows.clone()
+            for window in windows {
+                if window.design == id { event_to(mut s, window.conn, "gone", "{}", true) }
+            }
+        }
+        "copy" => {
+            require_method(verb == .Post)?
+            let record = std.bytes.of_str(design_js("record", [id.clone()])?)
+            let copy = std.json.Cursor.new(record)
+            let own = copy.field("name")?.as_str()?
+            let name = if body.len == 0 { "$own copy" } else { value.str_or("name", "$own copy")? }
+            let made = create_design(mut s, name, raw(copy.field("design")?)?, raw(copy.field("comments")?)?, prefix_of(id))?
+            // The copy looks the same until someone changes it, so it starts with the same picture.
+            if regular("$folder/thumb.png") {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow("$folder/thumb.png", MAX_THUMB)?
+                durable("${design_dir(s.root, made)}/thumb.png", bytes.view_of())?
+            }
+            return .Some(response(201, "{\"id\":${quoted(made)}}"))
+        }
+        "rename" => {
+            require_method(verb == .Post)?
+            let name = value.field("name")?.as_str()?
+            check_name(name, id)?
+            let command = "{\"id\":${quoted(random_hex(16)?)},\"at\":${wall_ms()},\"do\":\"apply\",\"by\":\"you\",\"label\":\"Rename ${type_of(id)}\",\"ops\":[{\"op\":\"design.set\",\"set\":{\"name\":${quoted(name)}}}]}"
+            let ran = design_js("run", [id.clone(), "@server", "[$command]"])?
+            let _ = broadcast_run(mut s, id, "@server", ran)?
+        }
+        "run" => {
+            require_method(verb == .Post)?
+            let client = value.field("client")?.as_str()?
+            if !valid_id(client) { fail Refused { status: 400, message: "Send a client ID made of lowercase letters, digits and hyphens." } }
+            let ran = design_js("run", [id.clone(), client.clone(), raw(value.field("commands")?)?])?
+            return .Some(response(200, broadcast_run(mut s, id, client, ran)?))
+        }
+        "agent" => {
+            require_method(verb == .Post)?
+            let sent = std.text.from_utf8_slice(body)?
+            let ran = design_js("agent", [id.clone(), sent.clone()])?
+            let answer = std.bytes.of_str(ran)
+            // An operation uses a kind the design lacks, and its brand may have it. Nothing has changed yet.
+            if std.json.Cursor.new(answer).opt_str("need")? is .Some(brand) {
+                let record = if s.designs.contains(brand) { "" } else { (try read_design(s.root, brand)).ok() ?? "{}" }
+                ran = design_js("agent", [id.clone(), sent, record])?
+            }
+            return .Some(response(200, broadcast_run(mut s, id, "@agent", ran)?))
+        }
+        "history" => {
+            require_method(get)?
+            return .Some(response(200, design_js("history", [id.clone()])?))
+        }
+        // Whom the pictures from the archives are by.
+        "credits" => {
+            require_method(get)?
+            let state = std.bytes.of_str(design_js("state", [id.clone()])?)
+            return .Some(response(200, design_credits(s.root, raw(std.json.Cursor.new(state).field("design")?)?)?))
+        }
+        // One step back or forth in the history. The answer says which step that was.
+        "step" => {
+            require_method(verb == .Post)?
+            let ran = design_js("step", [id.clone(), std.text.from_utf8_slice(body)?])?
+            let made = std.bytes.of_str(ran)
+            if std.json.Cursor.new(made).opt_str("refused")? is .Some(why) { fail Refused { status: 409, message: why } }
+            let _ = broadcast_run(mut s, id, "@agent", ran)?
+            return .Some(response(200, raw(std.json.Cursor.new(made).field("step")?)?))
+        }
+        "unlink" => {
+            require_method(verb == .Post)?
+            unlink_design(mut s, id, value.field("link")?.as_str()?, wall_ms())?
+        }
+        "touch" => {
+            require_method(verb == .Post)?
+            upload_link(mut s, id, who, conn, value.field("upload")?.as_str()?, value.bool_or("done", false)?)?
+        }
+        "wait" => {
+            require_method(verb == .Post)?
+            hold_comments(mut s, id, who, conn, value, mut tx)?
+            return .None
+        }
+        "live" => {
+            require_method(verb == .Get)?
+            let client = query_value(query, "client")?
+            if !valid_id(client) { fail Refused { status: 400, message: "Send a client ID made of lowercase letters, digits and hyphens." } }
+            let joined = design_js("joined", [id.clone(), client.clone()])?
+            let data = "{\"path\":${quoted(folder)},\"links\":${links_json(mut s, id, wall_ms())},${joined[1..joined.len()]}"
+            attach(mut s, id, client, conn)
+            stream_head(mut tx, date, "text/event-stream")
+            http.write_sse_event(mut tx, .Some("open"), .None, data, .Some(500))
+            return .None
+        }
+        "thumb" => {
+            if get {
+                if !regular("$folder/thumb.png") { fail Refused { status: 404, message: "Open the design to generate a thumbnail." } }
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow("$folder/thumb.png", MAX_THUMB)?
+                return .Some(http.Response.bytes(200, bytes.into_vec()).with_content_type("image/png").with_header("Cache-Control", "no-cache"))
+            }
+            require_method(verb == .Put)?
+            if body.len > MAX_THUMB { fail Refused { status: 413, message: "Send a thumbnail no larger than 2 MB." } }
+            if !png(body) { fail Refused { status: 415, message: "Send the thumbnail as PNG." } }
+            durable("$folder/thumb.png", body)?
+        }
+        // Draw a page, a part of one, all of them, or a file. The answer comes later, from the process that draws.
+        "draw-plan" => {
+            require_method(verb == .Post)?
+            let job = drawing_job(mut s, id, value)?
+            let ticket = plan_drawing(mut s, id, who, conn, move job)?
+            return .Some(response(202, "{\"ticket\":${quoted(ticket)}}"))
+        }
+        "draw" => {
+            require_method(verb == .Post)?
+            ask_drawing(mut s, drawing_job(mut s, id, value)?, false, conn)?
+            hold(mut tx)
+            return .None
+        }
+        _ => fail Refused { status: 404, message: "Use a documented design route." }
+    }
+    .Some(http.Response.no_content())
+}
+
+// A zero timeout checks immediately; omitting it holds the request until there is a comment or the socket closes.
+priv fn hold_comments(mut s: Server, id: str, who: Session, conn: http.ConnId, value: std.json.Cursor, mut tx: std.bytes.Bytes) -> ()
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.json.Bad, std.sys.IoError } {
+    let time = value.opt_u64("ms")?
+    if (time ?? 0) > 31536000000 { fail Refused { status: 400, message: "Give a wait of at most one year." } }
+    let ticket = value.str_or("ticket", "")?
+    if !ticket.is_empty() && (ticket.len() != 32 || !std.enc.is_lower_hex(ticket)) {
+        fail Refused { status: 400, message: "Send a valid wait ticket." }
+    }
+    if !id.is_empty() && !wait_was_unlinked(s.root, id, ticket, wall_ms()) { begin_link(mut s, id, who, conn, true)? }
+    start_wait(mut s, id, who, conn, time, ticket)
+    hold(mut tx)
+}
+
+priv fn drawing_hint(mut s: Server, who: Session) {
+    // Only the agent routes call this, leaving the actual start until after the HTTP handler.
+    if !who.key.is_empty() { s.draw_hint = true }
+}
+
+priv fn route(mut s: Server, conn: http.ConnId, req: http.WireRequest, rx: [u8],
+    date: [u8], mut tx: std.bytes.Bytes) -> Option<http.Response>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, Native }
+fails { Refused, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let verb = req.head.method
+    let path = http.path(rx, req.head)
+    let query = http.query_text(rx, req.head)
+    let start = req.body.off.to_u64()
+    let end = start + req.body.len.to_u64()
+    let body = rx[start..end]
+    let get = verb == .Get || verb == .Head
+    let parts = path.split("/")
+    let content = http.request_header(req, rx, "Content-Type") ?? ""
+    let value = std.json.Cursor.new(body)
+    let who = wire_session(http.request_header(req, rx, "X-Desma-Session") ?? "")?
+    // Only a local CLI caller can contribute an app path. A browser can open a previously recorded client by ID.
+    if !who.app.is_empty() && !has_bearer(s.token, req.head, rx) { who.app = "" }
+    match path {
+        "/api/hello" => {
+            require_method(get)?
+            // Report the identity recorded at startup even if the binary has since been updated.
+            return .Some(response(200, "{\"name\":\"desma\",\"version\":\"$VERSION\",\"pid\":${Native.pid()},\"build\":${quoted(s.build)}}"))
+        }
+        // What update.blood knows about a newer version. Home shows it.
+        "/api/update" => {
+            require_method(get)?
+            return .Some(response(200, update_text(mut s)))
+        }
+        "/api/link" => {
+            require_method(verb == .Post)?
+            // With a design or a brand the link leads to its page, else to the home page.
+            let id = if body.len == 0 { "" } else { value.str_or("design", "")? }
+            if !id.is_empty() { open_design(mut s, id)? }
+            let url = one_time(mut s, page_of(id)?)?
+            if !id.is_empty() { drawing_hint(mut s, who) }
+            return .Some(response(200, "{\"url\":${quoted(url)}}"))
+        }
+        "/enter" => {
+            require_method(verb == .Get)?
+            let code = query_value(query, "code")?
+            if code.len() != 64 || !std.enc.is_lower_hex(code) {
+                fail Refused { status: 401, message: "Run desma link for a new one-time address." }
+            }
+            let .Some(entry) = s.codes.get_cloned(code) else { fail Refused { status: 401, message: "Run desma link for a new one-time address." } }
+            let _ = s.codes.remove(code)
+            if entry.until <= s.now { fail Refused { status: 401, message: "Run desma link for a new one-time address." } }
+            // The renderer uses its page straight away once the code is spent. Window links still lead to their own URL.
+            if entry.to == "/draw.html" {
+                return .Some(static_reply(s, entry.to, "", true)?.with_header("Set-Cookie", "desma=${s.token}; HttpOnly; SameSite=Strict; Path=/"))
+            }
+            return .Some(http.Response.empty(303).with_header("Location", entry.to).with_header("Cache-Control", "no-store")
+                .with_header("Set-Cookie", "desma=${s.token}; HttpOnly; SameSite=Strict; Path=/"))
+        }
+        "/api/fonts" => {
+            require_method(verb == .Get)?
+            // A stylesheet can complete now or share the running job for its family.
+            let name = query_value(query.replace("+", "%20"), "family")?
+            let answer = font_family(mut s, name, conn, http.request_header(req, rx, "If-None-Match") ?? "")?
+            if answer.is_none() { hold(mut tx) }
+            return answer
+        }
+        "/api/guide" => {
+            require_method(get)?
+            return .Some(http.Response.text(200, design_js("guide", [])?))
+        }
+        "/api/quit" => {
+            require_method(verb == .Post)?
+            if !save_all(mut s) { fail Refused { status: 500, message: "A design could not be saved. Check the state folder and retry quit." } }
+            s.stop = true
+            return .Some(http.Response.no_content())
+        }
+        "/api/comments/wait" => {
+            require_method(verb == .Post)?
+            hold_comments(mut s, "", who, conn, value, mut tx)?
+            return .None
+        }
+        "/api/connection" => {
+            require_method(get)?
+            return .Some(response(200, connection_info(s.root)?))
+        }
+        "/api/connection/extension" => {
+            require_method(verb == .Post)?
+            open_extension(s.root)?
+            return .Some(http.Response.no_content())
+        }
+        "/api/connection/open" => {
+            require_method(verb == .Post)?
+            // Like the extension route, this uses the local session and opens only a path the server looks up.
+            open_client(s.root, value.field("client")?.as_str()?)?
+            return .Some(http.Response.no_content())
+        }
+        "/api/resolve" => {
+            require_method(verb == .Post)?
+            let id = resolve_reference(mut s, value.field("design")?.as_str()?, value.str_or("kind", "")?)?
+            return .Some(response(200, "{\"id\":${quoted(id)}}"))
+        }
+        "/api/session/end" => {
+            require_method(verb == .Post)?
+            end_session(mut s, who)?
+            return .Some(http.Response.no_content())
+        }
+        "/api/home" => {
+            require_method(verb == .Get)?
+            if s.homes.is_empty() { s.last_home = home_list(mut s)? }
+            s.homes.push(conn)
+            stream_head(mut tx, date, "text/event-stream")
+            tx.push_str("retry: 500\n\n")
+            http.write_sse_event(mut tx, .Some("open"), .None, s.last_home, .None)
+            return .None
+        }
+        "/api/designs" => {
+            if get { return .Some(response(200, std.json.encode(list_designs(mut s)?))) }
+            require_method(verb == .Post)?
+            let name = value.field("name")?.as_str()?
+            // A new design starts from a template, from the document that was sent, or empty.
+            let design = if value.opt_str("template")? is .Some(template) { template_design(s, template)? }
+                else if value.opt_field("design")? is .Some(given) { raw(given)? } else { empty_design(name, 1080, 1350) }
+            let id = create_design(mut s, name, design, "[]")?
+            drawing_hint(mut s, who)
+            return .Some(response(201, "{\"id\":${quoted(id)}}"))
+        }
+        "/api/brands" => {
+            if get {
+                let designs = list_designs(mut s)?
+                return .Some(response(200, std.json.encode(list_brands(mut s, designs)?)))
+            }
+            require_method(verb == .Post)?
+            // From a website, which takes a while, from a starter, from the document that was sent, or empty.
+            if value.opt_field("address")?.is_some() {
+                let bearer = http.request_header(req, rx, "Authorization") ?? ""
+                // The window has a cookie. Only desma sends the token itself, and only desma may name an address on this Mac.
+                start_site(mut s, value, bearer.starts_with("Bearer ") && same_token(bearer[7..bearer.len()], s.token), conn)?
+                drawing_hint(mut s, who)
+                hold(mut tx)
+                return .None
+            }
+            let (own, whole) = if value.opt_str("from")? is .Some(starter) { starter_design(s, starter)? } else { ("", "") }
+            let name = if whole.is_empty() { value.field("name")?.as_str()? } else { value.opt_str("name")? ?? own }
+            let design = if !whole.is_empty() { whole }
+                else if value.opt_field("design")? is .Some(given) { raw(given)? } else { design_js("blank", [name.clone()])? }
+            let id = create_design(mut s, name, design, "[]", BRAND)?
+            drawing_hint(mut s, who)
+            return .Some(response(201, "{\"id\":${quoted(id)}}"))
+        }
+        "/api/brands/starters" => {
+            require_method(get)?
+            return .Some(response(200, starter_list(s)?))
+        }
+        "/api/templates" => {
+            if get { return .Some(response(200, "[${std.text.join(list_templates(mut s)?.map { item => item.json.clone() }, ",")}]")) }
+            require_method(verb == .Post)?
+            let name = value.field("name")?.as_str()?
+            let kinds = if value.opt_field("kinds")? is .Some(given) { raw(given)? } else { "{}" }
+            let design = design_js("keep", [name.clone(), raw(value.field("page")?)?, kinds])?
+            let id = create_design(mut s, name, design, "[]", TEMPLATE)?
+            return .Some(response(201, "{\"id\":${quoted(id)}}"))
+        }
+        "/api/pictures" => {
+            require_method(verb == .Post)?
+            return .Some(upload(mut s, body)?)
+        }
+        // Take the background out of a stored picture. What was cut before is answered at once, the rest from a process.
+        "/api/pictures/cut" => {
+            require_method(verb == .Post)?
+            if start_cut(mut s, value, conn)? is .Some(reply) { return .Some(move reply) }
+            hold(mut tx)
+            return .None
+        }
+        // A page that is in no design, drawn once. The answer is the PNG.
+        "/api/picture" => {
+            require_method(verb == .Post)?
+            ask_drawing(mut s, page_job(mut s, value)?, true, conn)?
+            hold(mut tx)
+            return .None
+        }
+        // Look for pictures in the archives, or store one that was listed. The answer comes later, from a process of its own.
+        "/api/photos" => {
+            require_method(verb == .Post)?
+            start_search(mut s, value, conn)?
+            hold(mut tx)
+            return .None
+        }
+        "/api/photos/keep" => {
+            require_method(verb == .Post)?
+            start_keep(mut s, needed_argument(value, "id")?, conn)?
+            hold(mut tx)
+            return .None
+        }
+        // Where the process that draws waits for work. See renderer.blood.
+        "/api/draw" => {
+            require_method(verb == .Get)?
+            attach_renderer(mut s, query_value(query, "key")?, conn)?
+            stream_head(mut tx, date, "text/event-stream")
+            tx.push_str("retry: 500\n\n")
+            return .None
+        }
+        "/api/files" => {
+            require_method(verb == .Post)?
+            return .Some(upload_file(mut s, query_value(query, "name")?, body)?)
+        }
+        _ => ()
+    }
+    if parts.len() == 3 && parts[1] == "pictures" {
+        require_method(get)?
+        return .Some(picture_file(s, parts[2])?)
+    }
+    if parts.len() == 3 && parts[1] == "files" {
+        require_method(get)?
+        return .Some(stored_file(s, parts[2])?)
+    }
+    if parts.len() == 6 && path.starts_with("/api/brands/starters/") && parts[5] == "picture" {
+        require_method(verb == .Get)?
+        if start_starter(mut s, parts[4], conn)? is .Some(reply) { return .Some(move reply) }
+        hold(mut tx)
+        return .None
+    }
+    // A brand opens, runs, copies and is deleted at /api/designs like any design. These are the requests only a brand answers.
+    if parts.len() == 5 && parts[1] == "api" && parts[2] == "brands" && valid_id(parts[3]) {
+        match parts[4] {
+            "uses" => {
+                require_method(get)?
+                if !who.key.is_empty() { open_design(mut s, parts[3])?; begin_link(mut s, parts[3], who, conn, false)? }
+                return .Some(response(200, brand_uses(mut s, parts[3], query_value(query, "colour")?)?))
+            }
+            "recolour" => {
+                require_method(verb == .Post)?
+                if !who.key.is_empty() { open_design(mut s, parts[3])?; begin_link(mut s, parts[3], who, conn, false)? }
+                let changed = brand_recolour(mut s, parts[3], value.field("from")?.as_str()?, value.field("to")?.as_str()?)?
+                drawing_hint(mut s, who)
+                return .Some(response(200, changed))
+            }
+            // The whole kit in brands/<id>/package, or its guidelines as a page. Both come later, from a process of their own.
+            "export" | "guidelines" => {
+                require_method(if parts[4] == "export" { verb == .Post } else { verb == .Get })?
+                if !who.key.is_empty() { open_design(mut s, parts[3])?; begin_link(mut s, parts[3], who, conn, false)? }
+                start_kit(mut s, parts[4], parts[3], conn)?
+                hold(mut tx)
+                return .None
+            }
+            _ => ()
+        }
+    }
+    // A template too. It can also be deleted under its own address, and added to a design.
+    if (parts.len() == 4 || parts.len() == 5) && parts[1] == "api" && parts[2] == "templates" && valid_id(parts[3]) {
+        if parts.len() == 4 {
+            require_method(verb == .Delete)?
+            require_template(s.root, parts[3])?
+            return design_route(mut s, parts[3], "", verb, query, body, who, conn, date, mut tx)?
+        }
+        if parts[4] == "use" {
+            require_method(verb == .Post)?
+            let target = value.field("design")?.as_str()?
+            if !who.key.is_empty() {
+                open_design(mut s, parts[3])?
+                open_design(mut s, target)?
+                begin_link(mut s, parts[3], who, conn, false)?
+                begin_link(mut s, target, who, conn, false)?
+            }
+            let changed = use_template(mut s, parts[3], target, value.opt_str("agent")?)?
+            drawing_hint(mut s, who)
+            return .Some(response(200, changed))
+        }
+    }
+    if (parts.len() == 4 || parts.len() == 5) && parts[1] == "api" && parts[2] == "designs" && valid_id(parts[3]) {
+        let action = if parts.len() == 5 { parts[4].clone() } else { "" }
+        let answer = design_route(mut s, parts[3], action, verb, query, body, who, conn, date, mut tx)?
+        if !is_template(parts[3]) && (action == "" || action == "agent" || action == "run" ||
+            action == "step" || action == "rename" || action == "copy") { drawing_hint(mut s, who) }
+        return move answer
+    }
+    if parts.len() == 5 && parts[1] == "api" && parts[2] == "removed" && parts[4] == "restore" && valid_id(parts[3]) {
+        require_method(verb == .Post)?
+        let from = "${s.root}/removed/${parts[3]}"
+        let to = design_dir(s.root, parts[3])
+        if !directory(from) { fail Refused { status: 404, message: "That removed design is missing. Check its ID." } }
+        if std.sys.Fs.exists(to)? { fail Refused { status: 409, message: "A design already has that ID. Move it before restoring." } }
+        let _ = try std.sys.Fs.remove("$from/links.json")
+        let _ = try std.sys.Fs.remove("$from/waited.json")
+        let _ = try std.sys.Fs.remove("$from/unlinked-waits.json")
+        std.sys.Fs.rename(from, to)?
+        if !who.key.is_empty() { begin_link(mut s, parts[3], who, conn, false)? }
+        if !is_template(parts[3]) { drawing_hint(mut s, who) }
+        return .Some(http.Response.no_content())
+    }
+    if parts.len() == 5 && path.starts_with(FONT_ROUTE) {
+        require_method(verb == .Get)?
+        let answer = font_file(mut s, parts[4], conn)
+        if answer.is_none() { hold(mut tx) }
+        return answer
+    }
+    if parts.len() == 4 && parts[1] == "api" && valid_id(parts[3]) {
+        if parts[2] == "draw-plan" {
+            require_method(verb == .Post)?
+            claim_drawing(mut s, parts[3], who, conn)?
+            hold(mut tx)
+            return .None
+        }
+        if parts[2] == "answers" {
+            require_method(verb == .Put)?
+            answer_drawing(mut s, parts[3], content, body, date)?
+            return .Some(http.Response.no_content())
+        }
+        if parts[2] == "draw" {
+            if get { return .Some(response(200, drawing_text(s, parts[3])?)) }
+            require_method(verb == .Post)?
+            drawing_beat(mut s)
+            return .Some(http.Response.no_content())
+        }
+    }
+    if get && path.starts_with("/") && !path.starts_with("/api/") {
+        return .Some(static_reply(s, path, http.request_header(req, rx, "If-None-Match") ?? "")?)
+    }
+    fail Refused { status: 404, message: "Check the desma route or run desma help." }
+}
+
+// The same gate and dispatcher are used by the socket reactor and the port-free tests.
+pub fn gate(s: Server, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+    try { authorize(s.port, s.token, head, rx)? } catch {
+        Refused { status, message } => {
+            write_reply(mut tx, error_reply(status, message), date, true, head.method == .Head)
+            return false
+        }
+    }
+    if head.content_length > MAX_BODY {
+        write_reply(mut tx, error_reply(413, "Send a request no larger than 40 MB."), date, true, head.method == .Head)
+        return false
+    }
+    true
+}
+
+pub fn dispatch(mut s: Server, id: http.ConnId, req: http.WireRequest, rx: [u8],
+    date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction
+needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, Native } {
+    s.last_request = s.now
+    s.check_home = 1
+    let answer = try { route(mut s, id, req, rx, date, mut tx)? } catch {
+        Refused { status, message } => .Some(error_reply(status, message))
+        std.sys.IoError { .. } => .Some(error_reply(500, "A file operation failed. Check the state folder and retry."))
+        std.json.Bad { .. } => .Some(error_reply(400, "Send the expected JSON fields and try again."))
+        std.Malformed { .. } => .Some(error_reply(400, "Send valid UTF-8 and try again."))
+    }
+    if answer is .Some(reply) {
+        if !s.link_calls.is_empty() { end_links(mut s, id, false) }
+        write_reply(mut tx, move reply, date, close, req.head.method == .Head)
+        return .Respond
+    }
+    let path = http.path(rx, req.head)
+    // A drawn file can be as large as any request. The answer of a search holds one too, its sheet.
+    if path == "/api/picture" || path.ends_with("/draw") || path.starts_with("/api/photos") || path.starts_with(FONT_ROUTE) || path.starts_with("/api/draw-plan/") || path.starts_with("/api/brands") { return stream_action(0, MAX_BODY + 65536) }
+    stream_action(if path == "/api/home" || path.ends_with("/live") { 15000 } else { 0 })
+}

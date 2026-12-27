@@ -1,0 +1,87 @@
+{
+  "address": "http://site.test/many.html",
+  "name": "127.0.0.1",
+  "title": "Stock of the seed library",
+  "description": "",
+  "lang": "en",
+  "scheme": "light",
+  "colours": [
+    {
+      "value": "#FFFFFF",
+      "share": 0.6431,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#DCE8D2",
+      "share": 0.171,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#F2D9A6",
+      "share": 0.0855,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#7E9A6C",
+      "share": 0.0641,
+      "uses": [
+        "border"
+      ]
+    },
+    {
+      "value": "#26331F",
+      "share": 0.0363,
+      "uses": [
+        "text"
+      ]
+    }
+  ],
+  "darkColours": [],
+  "fonts": [
+    {
+      "family": "Helvetica",
+      "stack": "Helvetica, sans-serif",
+      "role": "heading",
+      "size": 24,
+      "weight": 700,
+      "lead": 0.667,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    },
+    {
+      "family": "Helvetica",
+      "stack": "Helvetica, sans-serif",
+      "role": "body",
+      "size": 12,
+      "weight": 400,
+      "lead": 1.333,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    }
+  ],
+  "logos": [],
+  "pictures": [],
+  "words": {
+    "headline": "Stock of the seed library",
+    "sub": "Every packet that has a drawer of its own.",
+    "cta": [],
+    "nav": []
+  },
+  "radius": null,
+  "notes": [
+    "The page does not say its name. The one here comes from its address.",
+    "Only the first 6000 elements were looked at."
+  ]
+}

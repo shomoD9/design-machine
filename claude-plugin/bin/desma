@@ -1,0 +1,69 @@
+#!/bin/sh
+# The desma command of the Claude Code plugin. Claude Code puts this folder on PATH. It runs the desma inside the Desma app when
+# that is at least as new as this plugin. Without one it says so and ends with 3. "desma get" installs or updates the app, with the
+# install.sh beside this file, which is the one from https://github.com/shomoD9/desma-releases.
+set -eu
+
+fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
+
+[ "$(uname -s)" = Darwin ] || fail 'desma needs a Mac.'
+# A native arm64 shell can identify itself without a sysctl call. The fallback allows a shell under Rosetta.
+if [ "$(uname -m)" != arm64 ]; then
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || printf 0)" = 1 ] || fail 'desma needs a Mac with Apple silicon.'
+fi
+system=$(sw_vers -productVersion)
+[ "${system%%.*}" -ge 15 ] || fail "desma needs macOS 15 or later, and this is macOS $system."
+
+# A launcher may be on PATH or reached through a symlink in another directory.
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case $target in
+        /*) self=$target ;;
+        *) self=$(dirname "$self")/$target ;;
+    esac
+done
+here=$(cd "$(dirname "$self")" && pwd -P)
+root=$(dirname "$here")
+
+version_in() { sed -n 's/^ *"version": *"\([0-9.]*\)".*/\1/p' "$1"; }
+
+# Compare version numbers component by component.
+reaches() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+$/ || b !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+    }'
+}
+
+# Sets "found" to the desma of an installed app that has at least version $1. Without one it is empty, and "old" is the version of an
+# app that is too old, if there is one.
+find_app() {
+    found=
+    old=
+    for folder in "${HOME:-}/Applications" /Applications; do
+        app="$folder/Desma.app/Contents"
+        [ -x "$app/MacOS/desma" ] || continue
+        [ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist" 2>/dev/null)" = dev.shomo.desma ] || continue
+        theirs=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist" 2>/dev/null) || continue
+        if reaches "$theirs" "$1"; then found="$app/MacOS/desma"; return; fi
+        old=$theirs
+    done
+}
+
+mine=$(version_in "$root/.claude-plugin/plugin.json")
+if [ "${1:-}" = get ]; then
+    [ $# -eq 1 ] || fail 'usage: desma get' 2
+    sh "$here/install.sh"
+    find_app "$mine"
+    if [ -n "$found" ]; then exit 0; fi
+    # A plugin can be out before its app. Say so, or an agent would run this again and again.
+    fail "This plugin needs version $mine or later, which has not been released yet. Try again another day." 3
+fi
+find_app "$mine"
+if [ -n "$found" ]; then exec "$found" "$@"; fi
+if [ -n "$old" ]; then
+    fail "Desma on this Mac is version $old, and this plugin needs $mine or later. \"desma get\" installs the newest one from its official release." 3
+fi
+fail 'Desma is not on this Mac. "desma get" installs it from its official release.' 3

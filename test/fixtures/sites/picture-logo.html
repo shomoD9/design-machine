@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- A logo as a picture, icons in the head, a picture for sharing, a second logo in the footer, and the name in JSON-LD only.
+     Pictures come in several sizes, one with words and a button over it.
+     The header also has a drawing from a sheet of many, and the footer the mark of a licence, which are not logos. Read by scripts/read-site.mjs. -->
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Accueil</title>
+<meta property="og:description" content="Des vélos réparés, vendus avec leur histoire.">
+<meta property="og:image" content="/picture/1200x630/335577-share.png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<link rel="icon" href="/picture/32x32/335577.png" sizes="32x32">
+<link rel="icon" href="/picture/192x192/335577.png" sizes="192x192">
+<link rel="apple-touch-icon" href="/picture/180x180/335577.png" sizes="180x180">
+<script type="application/ld+json">{ "@context": "https://schema.org", "@graph": [{ "@type": "WebPage", "name": "Accueil" }, { "@type": "Organization", "name": "Atelier Rayon" }] }</script>
+<script type="application/ld+json">{ this one is broken</script>
+<style>
+  body { margin: 0; background: #FAFAF7; color: #20242B; font: 16px/1.6 Helvetica, Arial, sans-serif; }
+  .site-header { background: #fff; padding: 12px 32px; display: flex; gap: 24px; align-items: center; }
+  h1 { font: italic 700 48px/1.1 Georgia, serif; }
+  main { padding: 32px; }
+  .row img { width: 320px; height: auto; }
+  html { background: #20242B; }
+  .sheet { width: 40px; height: 40px; background: url(/picture/400x400/999999-sprite.png) -80px 0; }
+  .story { position: relative; height: 400px; }
+  .story img { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .story div { position: relative; padding: 200px 32px 0; color: #fff; }
+  .story .go { display: inline-block; padding: 12px 20px; border-radius: 5px; background: #D83A34; font-weight: 700; text-decoration: none; }
+  .hero { height: 420px; background: url(/picture/900x420/884422.png) center / cover; }
+  a { color: inherit; }
+  footer { margin-top: 3600px; background: #20242B; color: #fff; padding: 40px; }
+</style>
+</head>
+<body>
+  <div class="site-header"><a class="site-logo" href="/"><img src="/picture/160x40/335577-logo.png" width="160" height="40" alt="Atelier Rayon"></a>
+    <ul class="menu"><li><a href="/velos">Vélos</a></li><li><a href="/atelier">Atelier</a></li></ul><a href="/"><div class="sheet logo"></div></a></div>
+  <div class="hero" aria-label="L'atelier"></div>
+  <main>
+    <h1>Un vélo a plusieurs vies</h1>
+    <h2>Nous réparons ce que d'autres jettent, et nous disons ce que nous avons changé.</h2>
+    <div class="row">
+      <img src="/picture/640x480/AA5533-640x480.png" alt="Un cadre rouge">
+      <img src="/picture/640x480/aa5533-640x480.png" alt="Un cadre rouge, en grand" hidden>
+      <img src="/picture/640x480/aa5533-640x480.png" srcset="/picture/640x480/aa5533-640x480.png 640w, /picture/1200x900/aa5533-1200x900.png 1200w" sizes="1200px" alt="Un cadre rouge, en grand">
+      <img src="/picture/480x480/557733.png" alt="Une roue">
+      <img src="/picture/120x120/557733.png" alt="Trop petite">
+      <img src="/picture/1x1/000000.png" width="600" height="400" alt="">
+      <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="400" height="300" alt="">
+    </div>
+    <div class="story"><img src="/picture/800x400/224466.png" alt="La salle"><div><a class="go" href="/rendez-vous">Prendre rendez-vous</a></div></div>
+  </main>
+  <footer><a href="https://licence.test/"><svg class="licence-logo" width="60" height="24"><rect width="60" height="24" fill="#FF00FF"/></svg></a>
+    <a href="/fr/"><svg class="footer-logo" width="80" height="40"><rect width="80" height="40" rx="6" fill="currentColor"/></svg></a></footer>
+</body>
+</html>

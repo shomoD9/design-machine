@@ -1,0 +1,39 @@
+// Answers what a template can do beyond a design: start a new design, and join one as its last page. routes.blood calls it.
+// The documents themselves stay in designs.blood, and what a template holds is worked out in web/template.js.
+namespace server
+
+pub fn require_template(root: str, id: str) -> () needs { std.sys.Fs } fails { Refused } {
+    if !valid_id(id) || !is_template(id) || !directory(design_dir(root, id)) {
+        fail Refused { status: 404, message: "Template is missing. Run desma template list to find it." }
+    }
+}
+
+// The line of the list, with a refusal where the list would leave the template out.
+priv fn readable_template(s: Server, id: str) -> str needs { std.sys.Fs, Native } fails { Refused } {
+    require_template(s.root, id)?
+    try { template_line(s, id)?.json } catch {
+        Refused { status, message } => fail Refused { status, message }
+        _ => fail unreadable(id)
+    }
+}
+
+// The document of a new design that starts from a template. create_design gives it a name and an ID.
+pub fn template_design(s: Server, id: str) -> str needs { std.sys.Fs, Native } fails { Refused, std.json.Bad } {
+    let line = std.bytes.of_str(readable_template(s, id)?)
+    let value = std.json.Cursor.new(line)
+    design_js("keep", [value.field("name")?.as_str()?, raw(value.field("page")?)?, raw(value.field("kinds")?)?])?
+}
+
+// Add a template to a design. Windows that show the design get the page like any other edit. `missing` names the kinds that no
+// longer exist, whose elements and effects stayed behind.
+pub fn use_template(mut s: Server, id: str, design: str, agent: Option<str>) -> str
+needs { std.sys.Fs, Native } fails { Refused, std.json.Bad } {
+    let line = readable_template(s, id)?
+    open_design(mut s, design)?
+    let request = if agent is .Some(name) { "{\"agent\":${quoted(name)}}" } else { "{}" }
+    let ran = design_js("use", [design.clone(), line, request])?
+    let _ = broadcast_run(mut s, design, "@agent", ran)?
+    let bytes = std.bytes.of_str(ran)
+    let value = std.json.Cursor.new(bytes)
+    "{\"id\":${raw(value.field("id")?)?},\"missing\":${raw(value.field("missing")?)?}}"
+}

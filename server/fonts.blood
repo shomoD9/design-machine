@@ -1,0 +1,360 @@
+// Keeps the editor's Google Fonts in private state. routes.blood asks for sheets and files, process.blood polls the workers,
+// and main.blood runs the hidden font worker. The worker only downloads. The server publishes complete answers to disk.
+namespace server
+
+const FONT_CSS: u64 = 512 * 1024
+const FONT_FILE: u64 = 10 * 1024 * 1024
+const FONT_SPACE: u64 = 200 * 1024 * 1024
+const FONT_DAY: u64 = 86400000
+const FONT_WAIT: u64 = 5000
+const FONT_HOST: str = "https://fonts.gstatic.com/"
+const FONT_ROUTE: str = "/api/fonts/file/"
+const SHEET_HOST: str = "https://fonts.googleapis.com/"
+const SAFARI_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15"
+
+@derive(std.Json)
+pub struct FontLink { pub file: str, pub url: str }
+
+@derive(std.Json)
+pub struct FontSheet { pub css: str, pub links: Vec<FontLink> }
+
+// The disk sheet is the authority for a URL. A stamp lets a warm lookup detect deletion or replacement without decoding CSS.
+pub struct FontSource { pub sheet: str, pub stamp: str, pub url: str }
+pub struct FontFailure { pub status: u16, pub until: u64 }
+pub struct FontWaiter { pub conn: http.ConnId, pub etag: str }
+
+pub struct FontRequest {
+    pub key: str
+    pub family: bool
+    pub value: str
+    pub waiters: Vec<FontWaiter>
+    pub until: u64
+}
+
+pub struct FontJob {
+    pub request: FontRequest
+    pub child: std.sys.IoChild
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn valid_family(name: str) -> bool {
+    if name.is_empty() || name.len() > 320 { return false }
+    let count: u64 = 0
+    for c in name.chars() {
+        count += 1
+        if count > 80 || !(std.text.is_alphanumeric(c) || c == ' ' || c == '-' || c == '\'' || c == '.' || c == '&') { return false }
+    }
+    true
+}
+
+priv fn font_hash(value: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(value))) }
+
+pub fn font_leaf(url: str) -> str { "${font_hash(url)}.woff2" }
+
+priv fn hashed_leaf(leaf: str, suffix: str) -> bool {
+    leaf.len() == 64 + suffix.len() && leaf.ends_with(suffix) && std.enc.is_lower_hex(leaf[0..64])
+}
+
+priv fn google_file(url: str) -> bool {
+    if !url.starts_with(FONT_HOST) || url.len() <= FONT_HOST.len() { return false }
+    // A CSS URL must be one printable address, without syntax that could change its meaning in the page.
+    for i in FONT_HOST.len()..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b >= 127 || b == '"' || b == '\'' || b == '\\' || b == '(' || b == ')' || b == '#' { return false }
+    }
+    true
+}
+
+pub fn font_file_ok(bytes: [u8]) -> bool { bytes.len >= 4 && bytes.len <= FONT_FILE && bytes[0..4] == b"wOF2" }
+
+// Keep the stylesheet byte for byte around its URLs. Reject a sheet whose URLs cannot all be served locally.
+pub fn rewrite_font_sheet(css: str) -> Option<FontSheet> {
+    if !css.contains("@font-face") || css.contains("@import") { return .None }
+    let links: Vec<FontLink> = []
+    let rewritten = std.text.with_capacity(css.len())
+    let from: u64 = 0
+    while (try css[from..css.len()].find("url(")) is .Ok(next) {
+        let start = from + next + 4
+        let end = start + (css[start..css.len()].find(")") ?? return .None)
+        let address = css[start..end].clone()
+        let trimmed = address.trim()
+        let url = if trimmed.len() >= 2 && ((trimmed.starts_with("\"") && trimmed.ends_with("\""))
+            || (trimmed.starts_with("'") && trimmed.ends_with("'"))) { trimmed[1..trimmed.len() - 1].clone() }
+            else { trimmed.clone() }
+        if !google_file(url) { return .None }
+        let file = font_leaf(url)
+        rewritten.push(css[from..start])
+        rewritten.push(address.replace(url, "$FONT_ROUTE$file"))
+        links.push(FontLink { file, url })
+        from = end
+    }
+    if links.is_empty() { return .None }
+    rewritten.push(css[from..css.len()])
+    .Some(FontSheet { css: rewritten, links })
+}
+
+priv fn font_stamp(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File && info.len > 0 {
+        return "${info.inode}:${info.len}:${info.modified.ns}"
+    }
+    ""
+}
+
+priv fn read_font_sheet(path: str) -> Option<FontSheet> needs { std.sys.Fs } {
+    if !directory(std.path.parent(path) ?? "") { return .None }
+    let sheet = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FONT_CSS * 4)?
+        std.json.decode_bytes<FontSheet>(bytes.view_of())?
+    } catch { _ => return .None }
+    if !sheet.css.contains("@font-face") || sheet.links.is_empty() { return .None }
+    .Some(move sheet)
+}
+
+priv fn index_sheet(mut s: Server, leaf: str, sheet: FontSheet) needs { std.sys.Fs } {
+    let stamp = font_stamp("${s.root}/fonts/$leaf")
+    if stamp.is_empty() { return }
+    for link in sheet.links {
+        if google_file(link.url) && link.file == font_leaf(link.url) && sheet.css.contains("$FONT_ROUTE${link.file}") {
+            s.font_sources.insert(link.file.clone(), FontSource { sheet: leaf.clone(), stamp: stamp.clone(), url: link.url.clone() })
+        }
+    }
+}
+
+priv fn source_of(mut s: Server, leaf: str) -> Option<FontSource> needs { std.sys.Fs } {
+    let folder = "${s.root}/fonts"
+    if !directory(folder) { return .None }
+    let known = s.font_sources.get_cloned(leaf)
+    if known is .Some(source) && font_stamp("$folder/${source.sheet}") == source.stamp { return known }
+    // An already cached browser can ask for a file first after a server restart. A removed sheet may also share a file with another.
+    if !s.font_indexed || known.is_some() {
+        let _ = s.font_sources.remove(leaf)
+        s.font_indexed = true
+        if (try std.sys.Fs.list(folder)) is .Ok(entries) {
+            for entry in entries {
+                if !hashed_leaf(entry.name, ".json") { continue }
+                if read_font_sheet("$folder/${entry.name}") is .Some(sheet) { index_sheet(mut s, entry.name, sheet) }
+            }
+        }
+    }
+    s.font_sources.get_cloned(leaf)
+}
+
+priv fn sheet_reply(css: str, etag: str) -> http.Response {
+    let tag = quoted(font_hash(css))
+    let reply = if tag == etag { http.Response.empty(304) } else {
+        http.Response.text(200, css.clone()).with_content_type("text/css; charset=utf-8")
+    }
+    reply.with_header("ETag", tag).with_header("Cache-Control", "no-cache")
+}
+
+priv fn file_reply(move bytes: Vec<u8>) -> http.Response {
+    http.Response.bytes(200, move bytes).with_content_type("font/woff2")
+        .with_header("Cache-Control", "public, max-age=31536000, immutable")
+}
+
+priv fn font_error(status: u16) -> http.Response {
+    error_reply(status, if status == 404 { "That Google font is missing." } else { "Google Fonts could not be reached or read." })
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn font_wait(mut s: Server, key: str, family: bool, value: str, waiter: FontWaiter) -> Option<http.Response> {
+    if s.font_failures.get_cloned(key) is .Some(failed) && failed.until > s.now { return .Some(font_error(failed.status)) }
+    for item in mut s.font_jobs {
+        if item.request.key == key { item.request.waiters.push(waiter.clone()); return .None }
+    }
+    for item in mut s.font_queue {
+        if item.key == key { item.waiters.push(waiter.clone()); return .None }
+    }
+    if s.font_queue.len() >= 512 { return .Some(font_error(503)) }
+    s.font_queue.push(FontRequest { key: key.clone(), family, value: value.clone(), waiters: [waiter.clone()], until: s.now + FONT_WAIT })
+    .None
+}
+
+pub fn font_family(mut s: Server, name: str, conn: http.ConnId, etag: str) -> Option<http.Response> needs { std.sys.Fs } fails { Refused } {
+    if !valid_family(name) { fail Refused { status: 400, message: "Give a Google Fonts family name of 1 to 80 characters." } }
+    let leaf = "${font_hash(std.text.lower(name))}.json"
+    if read_font_sheet("${s.root}/fonts/$leaf") is .Some(sheet) {
+        // Register the URLs before replying, so a browser can ask for the files immediately.
+        index_sheet(mut s, leaf, sheet)
+        return .Some(sheet_reply(sheet.css, etag))
+    }
+    font_wait(mut s, leaf, true, name, FontWaiter { conn, etag: etag.clone() })
+}
+
+pub fn font_file(mut s: Server, leaf: str, conn: http.ConnId) -> Option<http.Response> needs { std.sys.Fs, Native } {
+    if !hashed_leaf(leaf, ".woff2") { return .Some(font_error(404)) }
+    let .Some(source) = source_of(mut s, leaf) else { return .Some(font_error(404)) }
+    let path = "${s.root}/fonts/$leaf"
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, FONT_FILE)) is .Ok(bytes) && font_file_ok(bytes.view_of()) {
+        // The modification time is the cache's last use, including across server starts.
+        provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(path)) is .Ok(native) { Native.touch_font(native) } }
+        return .Some(file_reply(bytes.into_vec()))
+    }
+    font_wait(mut s, leaf, false, source.url, FontWaiter { conn, etag: "" })
+}
+
+priv fn start_font(s: Server, item: FontRequest) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, Native } fails { Refused, std.sys.IoError } {
+    let program = if s.font_worker.is_empty() { executable()? } else { s.font_worker.clone() }
+    let kind = if item.family { "family" } else { "file" }
+    let extra = if item.family { std.sys.Fs.resolve("${s.web}/font-axes.json")? } else { "" }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(std.sys.Command { program, args: ["font-worker", "--", kind, item.value.clone(), extra],
+        cwd: s.root.clone(), env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, options)?
+    child.close_stdin()
+    move child
+}
+
+priv fn read_font_job(mut job: FontJob) -> Option<bool> needs { std.sys.Process } {
+    let ended = job.child.try_wait() ?? .None
+    let ignored = std.bytes.Bytes.new()
+    for _ in 0..16u64 { if (job.child.read_stderr_within(mut ignored, 0) ?? 0) == 0 { break } }
+    let limit = if job.request.family { FONT_CSS } else { FONT_FILE }
+    // Check the size even for the stand-in. Once the process has exited, drain the last bytes in its pipe too.
+    for _ in 0..128u64 {
+        if (job.child.read_stdout_within(mut job.bytes, 0) ?? 0) == 0 { return ended.map { move status => status is .Code { code: 0 } } }
+        if job.bytes.len() > limit + 4 { return .Some(false) }
+    }
+    .None
+}
+
+priv fn keep_font(mut s: Server, item: FontRequest, bytes: [u8]) -> u16 needs { std.sys.Fs } {
+    if bytes == b"404\n" && item.family { return 404 }
+    if bytes.len < 5 || bytes[0..4] != b"200\n" { return 503 }
+    let data = bytes[4..bytes.len]
+    let folder = "${s.root}/fonts"
+    let prepared: Option<()> = try private_directory(folder)
+    if prepared.is_none() { return 503 }
+    let path = "$folder/${item.key}"
+    if item.family {
+        if data.len > FONT_CSS { return 503 }
+        let .Some(sheet) = rewrite_font_sheet(std.text.from_utf8_slice(data) ?? return 503) else { return 503 }
+        if (try unsynced(path, std.bytes.of_str(std.json.encode(sheet)))).is_err() { return 503 }
+        index_sheet(mut s, item.key, sheet)
+    } else {
+        if !font_file_ok(data) || (try unsynced(path, data)).is_err() { return 503 }
+    }
+    if s.font_sweep == 0 { s.font_sweep = s.now + 1000 }
+    200
+}
+
+priv fn answer_font(mut s: Server, item: FontRequest, bytes: [u8], date: [u8]) needs { std.sys.Fs } {
+    let status = keep_font(mut s, item, bytes)
+    if status != 200 {
+        // Keep failure memory bounded even if a page asks for a fresh name in every request.
+        if s.font_failures.len() >= 4096 {
+            for key in s.font_failures.keys_view().to_vec() {
+                if s.font_failures.get_cloned(key) is .Some(old) && old.until <= s.now { let _ = s.font_failures.remove(key) }
+            }
+        }
+        if s.font_failures.len() < 4096 {
+            s.font_failures.insert(item.key.clone(), FontFailure { status, until: s.now + if status == 404 { 600000 } else { 10000 } })
+        }
+    }
+    if item.waiters.is_empty() { return }
+    let path = "${s.root}/fonts/${item.key}"
+    let sheet: Option<FontSheet> = if status == 200 && item.family { read_font_sheet(path) } else { .None }
+    for waiter in item.waiters {
+        let reply = if status != 200 { font_error(status) }
+            else if sheet is .Some(kept) { sheet_reply(kept.css, waiter.etag) }
+            else if !item.family { file_reply(bytes[4..bytes.len].to_vec()) }
+            else { font_error(503) }
+        finish_drawing(mut s, waiter.conn, move reply, date)
+    }
+}
+
+pub fn fonts_tick(mut s: Server, date: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let i: u64 = 0
+    while i < s.font_jobs.len() {
+        let done = read_font_job(mut s.font_jobs[i])
+        if done.is_none() && s.now < s.font_jobs[i].request.until { i += 1; continue }
+        let FontJob { request, child, bytes } = s.font_jobs.remove(i) catch { std.NotFound { .. } => break }
+        child.abort()
+        if done ?? false { answer_font(mut s, request, bytes.view_of(), date) }
+        else { answer_font(mut s, request, b"", date) }
+    }
+    // A page can need many subsets at once. Queue them while a small number of network workers run.
+    while !s.font_queue.is_empty() && s.font_jobs.len() < 8 {
+        let item = s.font_queue.remove(0) catch { std.NotFound { .. } => break }
+        let started: Option<std.sys.IoChild> = if s.now < item.until { try start_font(s, item) } else { .None }
+        let .Some(child) = move started else { answer_font(mut s, item, b"", date); continue }
+        s.font_jobs.push(FontJob { request: move item, child: move child })
+    }
+    if s.font_sweep != 0 && s.now >= s.font_sweep {
+        let over = trim_fonts("${s.root}/fonts", wall_ms(), FONT_SPACE)
+        s.font_sweep = if over { s.now + 3600000 } else { 0 }
+    }
+}
+
+pub fn font_disconnected(mut s: Server, conn: http.ConnId) {
+    // A later waiter can still use the work, so only remove the connection.
+    for i in 0..s.font_jobs.len() { leave_font(mut s.font_jobs[i].request, conn) }
+    for i in 0..s.font_queue.len() { leave_font(mut s.font_queue[i], conn) }
+}
+
+priv fn leave_font(mut item: FontRequest, conn: http.ConnId) {
+    item.waiters = item.waiters.filter { waiter => waiter.conn != conn }
+}
+
+pub fn trim_fonts(folder: str, now: u64, limit: u64) -> bool needs { std.sys.Fs } {
+    if !directory(folder) { return false }
+    let entries = std.sys.Fs.list(folder) ?? return false
+    let total: u64 = 0
+    let old: Vec<(i64, str, u64)> = []
+    for entry in entries {
+        if !hashed_leaf(entry.name, ".woff2") && !hashed_leaf(entry.name, ".json") { continue }
+        let path = "$folder/${entry.name}"
+        let info = std.sys.Fs.lstat(path) ?? continue
+        if info.kind != .File { continue }
+        total += info.len
+        let used = info.modified.ns / 1000000
+        // Keep the small sheets as the source of truth even when old subset bytes need room.
+        if entry.name.ends_with(".woff2") && used + FONT_DAY.to_i64() < now.to_i64() { old.push((used, path, info.len)) }
+    }
+    old.sort_by_key { file => file.0 }
+    for (_, path, size) in old {
+        if total <= limit { break }
+        if (try std.sys.Fs.remove(path)).is_ok() { total -= size }
+    }
+    total > limit
+}
+
+// Only the worker uses the HTTPS client. It reuses the archive deadlines, redirect handling and response bounds.
+priv fn fetch_font(kind: str, value: str, axes: str, until: u64) -> (u16, Vec<u8>)
+needs { Web, std.sys.Fs, std.sys.Clock } fails { WebFailed, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if kind == "file" && google_file(value) {
+        let reply = one_try(value, FONT_FILE, until, FONT_HOST, SAFARI_AGENT)?
+        if reply.status == 200 && font_file_ok(reply.body.view_of()) { return (200, reply.body.clone()) }
+    }
+    if kind == "family" && valid_family(value) {
+        let rules = stored_text(axes)?
+        let config = std.json.Cursor.new(std.bytes.of_str(rules))
+        let tries: Vec<str> = []
+        let known = std.json.decode<Map<str, str>>(raw(config.field("known")?)?)?
+        for key in known.keys_view() {
+            if std.text.lower(key) == std.text.lower(value) { tries.push(known.get_cloned(key) ?? ""); break }
+        }
+        let defaults = std.json.decode<Vec<str>>(raw(config.field("tries")?)?)?
+        for suffix in defaults { if !(tries.any { earlier => earlier == suffix }) { tries.push(suffix.clone()) } }
+        let name = encoded(value).replace("%20", "+")
+        for suffix in tries {
+            let reply = one_try("${SHEET_HOST}css2?family=$name$suffix&display=swap", FONT_CSS, until, SHEET_HOST, SAFARI_AGENT)?
+            if reply.status == 200 { return (200, reply.body.clone()) }
+            // Axis errors also say “Missing font family”. Only the plain request can establish a missing family.
+            if reply.status == 400 || reply.status == 404 {
+                if !suffix.is_empty() { continue }
+                let body = std.text.from_utf8_slice(reply.body.view_of()) ?? ""
+                if reply.status == 404 || body.contains("The requested font families are not available.") { return (404, []) }
+            }
+            break
+        }
+    }
+    (503, [])
+}
+
+pub fn run_font(kind: str, value: str, axes: str) -> u8 needs { Web, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let (status, bytes): (u16, Vec<u8>) = try { fetch_font(kind, value, axes, mono_ms() + FONT_WAIT)? } catch { _ => (503u16, []) }
+    print_line("$status")?
+    if status == 200 { std.sys.Stdio.write_out(bytes.view_of())? }
+    0
+}

@@ -1,0 +1,42 @@
+/* The brand's own page. brand.html loads it after style.css, whose colours, buttons and menus it shares. */
+/* The bar on top, the sections in a row under it, and the brand itself. */
+body.brand { display: grid; grid-template: 56px auto minmax(0, 1fr) / minmax(0, 1fr); height: 100dvh; background: var(--surface); }
+.mac body.brand { grid-template-rows: 52px auto minmax(0, 1fr); } .mac body.brand #top { padding-left: 88px; }
+#toc { grid-area: 2 / 1; width: min(1060px, 100%); margin: 0 auto; display: flex; gap: 4px; padding: 12px 28px 10px; overflow-x: auto; scrollbar-width: none; }
+#toc a { display: flex; gap: 6px; align-items: center; padding: 7px 12px; border-radius: 6px; font-weight: 500; color: var(--muted); text-decoration: none; white-space: nowrap; flex: none; } #toc a:hover { background: var(--hover); color: var(--text); } #toc a b { font-size: 11.5px; font-weight: 500; opacity: .75; }
+#all { grid-area: 3 / 1; overflow: auto; padding: 0 40px 120px; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+#all > * { max-width: 980px; margin-inline: auto; }
+.title { display: block; width: 100%; font-size: 58px; line-height: 1.4; background: none; border: 0; border-radius: 8px; padding: 25px 0 5px; } /* a field cuts letters off at its line height, and some typefaces hang low */ .title:focus { outline: none; }
+
+.part { padding: 22px 0 26px; border-top: 1px solid var(--line); scroll-margin-top: 8px; }
+.part.over { background: var(--surface); box-shadow: 0 0 0 8px var(--surface); border-radius: 4px; }
+.part > header { display: flex; align-items: center; gap: 6px; } .part > header input.name { font-size: 17px; margin-left: -7px; flex: 1; }
+.part .btn.icon, .part .add { opacity: .55; } .part:hover .btn.icon, .part:hover .add, .part .btn:focus-visible { opacity: 1; }
+.plain { display: block; width: 100%; background: none; border: 1px solid transparent; border-radius: 7px; padding: 5px 7px; margin-left: -8px; resize: none; line-height: 1.5; field-sizing: content; overflow: hidden; }
+.plain:hover { border-color: var(--line); } .plain:focus { outline: none; border-color: var(--line2); background: var(--surface); } .plain::placeholder { color: transparent; } .part:hover .plain::placeholder, .plain:focus::placeholder { color: var(--faint); }
+.part > .plain { color: var(--muted); max-width: 660px; margin-bottom: 8px; }
+.thing { position: relative; min-width: 0; touch-action: none; user-select: none; -webkit-user-select: none; } .thing.at { box-shadow: -3px 0 0 var(--signal); }
+.thing .dot { position: absolute; right: 6px; top: 6px; background: var(--raised); width: 26px; height: 26px; opacity: 0 !important; } .thing:hover .dot, .thing .dot:focus-visible { opacity: 1 !important; }
+.thing .under { padding: 7px 2px 0; } .thing .under b { font-weight: 500; display: block; } .thing .under .mono { color: var(--muted); } .thing .under p { color: var(--muted); font-size: 12px; margin: 2px 0 0; white-space: pre-wrap; }
+
+/* Colours stand next to each other, the way they are used */
+.colours { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 18px 0; } .colours.few { grid-template-columns: repeat(var(--n), minmax(0, 220px)); }
+.colours .under { padding-right: 14px; } .colours .pour { display: block; width: 100%; height: 124px; box-shadow: inset 0 0 0 1px rgb(127 127 127 / .22); }
+
+.type { display: grid; grid-template-columns: minmax(0, 1fr) 250px; gap: 24px; align-items: center; padding: 14px 0; border-top: 1px solid var(--line); width: 100%; text-align: left; } .type:first-child { border-top: 0; }
+.type .words { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; padding: 2px 0; } .type .under { padding: 0 30px 0 0; }
+.shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 18px 16px; margin-top: 6px; }
+.shelf .sheet { height: 160px; width: 100%; border-radius: 6px; background: var(--surface); display: grid; grid-template: 100% / 100%; place-items: center; overflow: hidden; border: 1px solid var(--line); } .shelf .thing:hover .sheet { border-color: var(--line2); }
+.shelf .sheet > span { transform: scale(1.7); } .shelf .sheet img, .shelf .sheet canvas { max-width: 76%; max-height: 72%; object-fit: contain; pointer-events: none; }
+.words-of { padding: 10px 0 6px; max-width: 700px; } .words-of input.name { margin-left: -7px; } .words-of .plain { font-size: 14px; }
+.prose { cursor: text; } .prose p { margin: 0; } .prose p + p, .prose ul + p, .prose ol + p, .prose p + ul, .prose p + ol { margin-top: 8px; } .prose ul, .prose ol { margin: 0; padding-left: 20px; } .prose li + li { margin-top: 3px; } .prose b { font-weight: 600; }
+
+/* A thing of an invented type: what it holds, as a table */
+.data-of { padding: 10px 0 6px; } .data-of .under p { max-width: 660px; } .data { margin-top: 10px; overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); padding: 4px 14px; font-size: 12px; line-height: 1.5; } .data-of:hover .data { border-color: var(--line2); }
+.data dl { margin: 0; display: grid; grid-template-columns: minmax(80px, max-content) minmax(0, 1fr); gap: 0 18px; } .data dt { color: var(--muted); padding: 6px 0; } .data dd { margin: 0; padding: 6px 0; min-width: 0; }
+.data > dl > dd:has(table), .data > dl > dt:has(+ dd > table) { grid-column: 1 / -1; } .data table { border-collapse: collapse; } .data th { font-weight: 400; color: var(--muted); text-align: left; } .data th, .data td { padding: 6px 18px 6px 0; vertical-align: top; border-top: 1px solid var(--line); } .data tr:first-child th { border-top: 0; }
+.data .chip { display: inline-flex; align-items: center; gap: 6px; } .data .chip i { width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgb(127 127 127 / .3); }
+.nothing { color: var(--faint); padding: 4px 0; }
+.fields { width: 250px; display: grid; gap: 8px; max-height: min(560px, 80vh); overflow: auto; }
+
+@media (max-width: 1000px) { #toc { padding-inline: 14px; } #all { padding-inline: 26px; } }

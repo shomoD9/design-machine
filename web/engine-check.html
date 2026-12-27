@@ -1,0 +1,397 @@
+<!-- Runs the browser renderer checks for agents and anyone verifying the editor's canvas and worker support. -->
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Renderer checks</title>
+<style>
+  /* Keep the status and each sample visible together. */
+  body { font: 16px system-ui, sans-serif; margin: 2rem; }
+  li { margin: 0.7rem 0; }
+  canvas { display: block; max-width: 100%; border: 1px solid #888; }
+</style>
+<h1>Renderer checks</h1>
+<p id="status" role="status">Running…</p>
+<ol id="results"></ol>
+<script type="module">
+  /* Connects the renderer to visible assertions and window.__results for browser verification. */
+  import { createEngine } from "./engine.js";
+  import { KINDS } from "./kinds.js";
+  import { cropFrame, cropStart } from "./crop.js";
+
+  const results = [];
+  const list = document.querySelector("#results");
+  const status = document.querySelector("#status");
+  const engine = createEngine();
+  const sample = document.createElement("canvas");
+  sample.width = sample.height = 16;
+  const sampleCtx = sample.getContext("2d");
+  sampleCtx.fillStyle = "#08a";
+  sampleCtx.fillRect(0, 0, 16, 16);
+  const kinds = {
+    program: { id: "program", type: "element", code: `
+await Promise.resolve();
+ctx.fillStyle = u.mix("#123", "#acf", u.rnd());
+ctx.fillRect(0, 0, w, h);` },
+    tint: { id: "tint", type: "effect", pad: "padding",
+      params: [{ id: "padding", type: "range", value: 3 }], code: `
+const data = u.pixels();
+for (let i = 0; i < data.data.length; i += 4) {
+  if (data.data[i + 3]) {
+    data.data[i] = 0;
+    data.data[i + 1] = 255;
+    data.data[i + 2] = 0;
+  }
+}
+u.put(data);` },
+    stop: { id: "stop", type: "element", code: `
+ctx.fillRect(0, 0, w, h);
+if (p.loop) { while (true) {} }` },
+    syntax: { id: "syntax", type: "element", code: "const invalid = ;" },
+    network: { id: "network", type: "element", code: "await fetch('/renderer-check-should-not-request');" },
+  };
+
+  const element = (id, kind, p = {}, extra = {}) => ({
+    id, kind, p, x: 0, y: 0, w: 120, h: 60, r: 0, o: 1, fx: [], ...extra,
+  });
+  const assert = (ok, message) => { if (!ok) throw new Error(message); };
+  const pixel = (canvas, x, y) => [...canvas.getContext("2d").getImageData(x, y, 1, 1).data].join(",");
+  const visible = canvas => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height)
+    .data.some((byte, i) => i % 4 === 3 && byte > 0);
+
+  // Copy a completed bitmap to the list and release its transferable backing store.
+  function preview(result) {
+    const canvas = document.createElement("canvas");
+    canvas.width = result.bitmap.width;
+    canvas.height = result.bitmap.height;
+    canvas.getContext("2d").drawImage(result.bitmap, 0, 0);
+    result.bitmap.close();
+    return canvas;
+  }
+
+  async function check(name, run) {
+    const row = document.createElement("li");
+    list.append(row);
+    try {
+      const { detail, canvas } = await run();
+      results.push({ name, ok: true, detail });
+      row.textContent = `Pass · ${name} · ${detail}`;
+      if (canvas) row.append(canvas);
+    } catch (error) {
+      const detail = String(error.message ?? error);
+      results.push({ name, ok: false, detail });
+      row.textContent = `Fail · ${name} · ${detail}`;
+    }
+  }
+
+  // Draw the five built-ins and an asynchronous program through the public renderer.
+  const samples = [
+    element("text", "text", { text: "Wrapped canvas text\nSecond paragraph", size: 14, track: 0.06, fit: true }),
+    element("shape", "shape", { shape: "star", sides: 5, fill: "#e76f51", stroke: "#222", strokeW: 2 }),
+    element("line", "line", { color: "#222", width: 3, cap: "round", headEnd: "arrow", bend: 12 }),
+    element("path", "path", { d: "M0 10 Q20 -8 40 10 L40 20 H0 Z", vw: 40, vh: 20, fill: "#598", stroke: "#222" }),
+    element("image", "image", { src: sample.toDataURL(), fit: "cover", mask: "ellipse" }),
+    element("program", "program"),
+  ];
+  for (const el of samples) {
+    await check(el.id, async () => {
+      const result = await engine.render(el, kinds, 1);
+      const canvas = preview(result);
+      assert(!result.note && visible(canvas), result.note || "empty bitmap");
+      return { detail: `${canvas.width} × ${canvas.height} px`, canvas };
+    });
+  }
+
+  await check("effect pixels and pad", async () => {
+    const result = await engine.render(element("effect", "program", {}, { fx: [{ id: "fx", kind: "tint", p: {} }] }), kinds, 1);
+    const canvas = preview(result);
+    assert(result.pad === 3 && canvas.width === 126, "effect pad is missing");
+    assert(pixel(canvas, 10, 10) === "0,255,0,255", result.note || "effect did not change pixels");
+    return { detail: "green pixels with 3 px of padding", canvas };
+  });
+
+  // Start one blocked program and confirm a separate kind can finish during its timeout.
+  const loop = engine.render(element("loop", "stop", { loop: true }), kinds, 1);
+  await check("independent worker", async () => {
+    const result = await engine.render(element("parallel", "program"), kinds, 1);
+    const canvas = preview(result);
+    assert(visible(canvas) && result.ms < 4000, "another kind was blocked by the loop");
+    return { detail: "another kind rendered during the loop", canvas };
+  });
+  await check("endless loop", async () => {
+    const result = await loop;
+    const canvas = preview(result);
+    assert(result.note.includes("stopped after 4 s") && visible(canvas), result.note || "timeout or checkpoint missing");
+    return { detail: result.note, canvas };
+  });
+  await check("worker replacement", async () => {
+    const result = await engine.render(element("retry", "stop"), kinds, 1);
+    const canvas = preview(result);
+    assert(visible(canvas) && !result.note, result.note || "replacement worker did not draw");
+    return { detail: "the same kind rendered after termination", canvas };
+  });
+  for (const [kind, expected] of [["syntax", /syntax|unexpected|expression/i], ["network", /fetch.*line 1/is]]) {
+    await check(kind, async () => {
+      const result = await engine.render(element(kind, kind), kinds, 1);
+      const canvas = preview(result);
+      assert(expected.test(result.note), result.note || "expected program error");
+      return { detail: result.note, canvas };
+    });
+  }
+
+  // Exercise the pending queue, bitmap cap, and page compositor through their normal entry points.
+  await check("latest pending render and cap", async () => {
+    const old = engine.render(element("wide", "shape"), kinds, 1);
+    const latest = engine.render(element("wide", "shape", {}, { w: 8192 }), kinds, 1);
+    assert(await old === null, "superseded render started");
+    const canvas = preview(await latest);
+    assert(canvas.width === 4096 && canvas.height === 30, "bitmap scale was not capped proportionally");
+    return { detail: `${canvas.width} × ${canvas.height} px` };
+  });
+  await check("page composite", async () => {
+    const els = [
+      element("rotated", "shape", { fill: "#f00" }, { x: 12, y: 7, w: 20, h: 6, r: 90, o: 0.5, blend: "multiply" }),
+      element("hidden", "shape", { fill: "#000" }, { hide: true }),
+    ];
+    const canvas = await engine.exportPage({ w: 30, h: 20, bg: "#fff", els }, kinds, 1);
+    assert(pixel(canvas, 22, 6) === "255,127,127,255" || pixel(canvas, 22, 6) === "255,128,128,255",
+      "rotation, alpha, blend, or visibility did not match");
+    assert(pixel(canvas, 2, 2) === "255,255,255,255", "page background missing");
+    return { detail: "visible items composited inside the page", canvas };
+  });
+  // Compare two canvases byte by byte: the largest difference of any channel, and how many pixels differ at all.
+  const bytes = canvas => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+  function difference(a, b) {
+    const one = bytes(a), two = bytes(b);
+    assert(a.width === b.width && a.height === b.height, "the two pictures have different sizes");
+    let most = 0, count = 0;
+    for (let i = 0; i < one.length; i += 4) {
+      const by = Math.max(...[0, 1, 2, 3].map(k => Math.abs(one[i + k] - two[i + k])));
+      if (by) { count++; most = Math.max(most, by); }
+    }
+    return { most, count };
+  }
+
+  // Shapes and cut pictures as the renderer drew them before the two shared their outlines (commit e98d8ac), kept word for
+  // word where it matters. Drawing both here compares them on whatever browser and graphics card opened the page.
+  const former = {
+    box(w, h, radius = 0, ellipse = false) {
+      const path = new Path2D();
+      if (ellipse) path.ellipse(w / 2, h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+      else path.roundRect(0, 0, w, h, Math.max(0, Math.min(Math.min(w, h) / 2, radius)));
+      return path;
+    },
+    shape(ctx, w, h, p) {
+      const clamp = (value, low = 0, high = 1) => Math.max(low, Math.min(high, value));
+      const paint = path => {
+        ctx.fillStyle = p.fill; ctx.fill(path);
+        if (!p.stroke) return;
+        ctx.strokeStyle = p.stroke; ctx.lineWidth = p.strokeW; ctx.setLineDash(p.dash ? [p.dash] : []); ctx.stroke(path);
+      };
+      const shape = p.shape;
+      if (shape === "rect" || shape === "ellipse") { paint(former.box(w, h, p.radius, shape === "ellipse")); return; }
+      const path = new Path2D();
+      const start = (p.start ?? -90) * Math.PI / 180;
+      const inner = clamp(p.inner ?? 0.5);
+      const point = (angle, factor = 1) => [w / 2 * (1 + Math.cos(angle) * factor), h / 2 * (1 + Math.sin(angle) * factor)];
+      if (shape === "arc" || shape === "ring") {
+        const sweep = clamp(p.sweep ?? (shape === "arc" ? 270 : 360), -360, 360);
+        const end = start + sweep * Math.PI / 180;
+        path.ellipse(w / 2, h / 2, w / 2, h / 2, 0, start, end, sweep < 0);
+        if (shape === "ring") {
+          path.lineTo(...point(end, inner));
+          if (inner > 0) path.ellipse(w / 2, h / 2, w / 2 * inner, h / 2 * inner, 0, end, start, sweep >= 0);
+          path.closePath();
+        }
+      } else {
+        const sides = shape === "triangle" ? 3 : shape === "diamond" ? 4 : clamp(Math.round(p.sides ?? 5), 3, 1024);
+        const count = shape === "star" ? sides * 2 : sides;
+        path.moveTo(...point(start));
+        for (let i = 1; i < count; i++) path.lineTo(...point(start + i * Math.PI * 2 / count, shape === "star" && i % 2 ? inner : 1));
+        path.closePath();
+      }
+      paint(path);
+    },
+  };
+
+  // Draw with the former code into a canvas of the same size and scale as the renderer's bitmap.
+  function formerly(like, pad, scale, draw) {
+    const canvas = document.createElement("canvas");
+    canvas.width = like.width;
+    canvas.height = like.height;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(scale, 0, 0, scale, pad * scale, pad * scale);
+    draw(ctx);
+    return canvas;
+  }
+
+  const settings = [{ fill: "#e76f51" }, { fill: "#e76f5180", stroke: "#222", strokeW: 5, radius: 17, sides: 7, inner: 0.31, start: 24, sweep: 200 },
+    { fill: "#264653", stroke: "#e9c46a", strokeW: 3, dash: 9, sides: 12, inner: 0.8, start: -140, sweep: -75 }];
+  for (const shape of ["rect", "ellipse", "triangle", "diamond", "star", "polygon", "arc", "ring"]) {
+    await check(`${shape} is drawn as before`, async () => {
+      for (const p of settings) {
+        const result = await engine.render(element("same", "shape", { shape, ...p }, { w: 133, h: 87 }), kinds, 2);
+        const { pad } = result, canvas = preview(result);
+        const { most, count } = difference(canvas, formerly(canvas, pad, 2, ctx => former.shape(ctx, 133, 87, { shape, ...p })));
+        assert(!count, `${count} pixels differ, by up to ${most}`);
+      }
+      return { detail: `${settings.length} settings, no pixel differs` };
+    });
+  }
+
+  // A picture with a different colour everywhere, so a shifted or resized one cannot pass.
+  const chart = document.createElement("canvas");
+  chart.width = 96; chart.height = 64;
+  const chartCtx = chart.getContext("2d");
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 12; x++) {
+    chartCtx.fillStyle = `hsl(${(x * 12 + y * 45) % 360} 70% ${30 + x * 4}%)`;
+    chartCtx.fillRect(x * 8, y * 8, 8, 8);
+  }
+  await check("cut pictures are drawn as before", async () => {
+    const source = await createImageBitmap(await (await fetch(chart.toDataURL())).blob());
+    let last;
+    for (const p of [{}, { radius: 22 }, { mask: "none", radius: 9, zoom: 1.7, px: 0.2 }, { mask: "ellipse", radius: 30 }]) {
+      const canvas = last = preview(await engine.render(element("cut", "image", { src: chart.toDataURL(), ...p }), kinds, 2));
+      const before = formerly(canvas, 0, 2, ctx => {
+        const zoom = p.zoom ?? 1, w = 120 * zoom, h = 80 * zoom;
+        ctx.clip(former.box(120, 60, p.radius, p.mask === "ellipse"));
+        ctx.drawImage(source, (120 - w) * (p.px ?? 0.5), (60 - h) * 0.5, w, h);
+      });
+      const { most, count } = difference(canvas, before);
+      assert(!count, `${count} pixels differ, by up to ${most}`);
+    }
+    return { detail: "corners, zoom and the ellipse, no pixel differs", canvas: last };
+  });
+
+  // Cut a one-colour picture and fill the same shape with that colour, then compare how much of each pixel is covered.
+  // A browser may smooth the edge of a cut and of a fill a little differently.
+  for (const mask of KINDS.image.params.find(param => param.id === "mask").options.filter(name => name !== "none")) {
+    await check(`picture cut to ${mask}`, async () => {
+      const start = Object.fromEntries(KINDS.shape.params.map(param => [param.id, param.value]));
+      const box = { w: 120, h: 90 };
+      const filled = bytes(preview(await engine.render(element("fill", "shape", { ...start, shape: mask, fill: "#0088aa" }, box), kinds, 2)));
+      const cut = bytes(preview(await engine.render(element("cut", "image", { src: sample.toDataURL(), mask }, box), kinds, 2)));
+      let most = 0, covered = 0, colour = 0;
+      for (let i = 3; i < cut.length; i += 4) {
+        most = Math.max(most, Math.abs(cut[i] - filled[i]));
+        if (cut[i] < 255) continue;
+        covered++;
+        colour = Math.max(colour, ...[3, 2, 1].map(back => Math.abs(cut[i - back] - filled[i - back])));
+      }
+      assert(covered > 1000 && most <= 16, `coverage differs by up to ${most} of 255`);
+      assert(colour <= 1, `the picture's colour changed by up to ${colour}`);
+      const canvas = preview(await engine.render(element("cut", "image", { src: chart.toDataURL(), mask }, box), kinds, 2));
+      return { detail: `covers the same pixels as the shape, within ${most} of 255 at the edge`, canvas };
+    });
+  }
+
+  // The new shapes fill their box to all four sides, wide or tall, and an arch keeps a half circle on straight sides.
+  await check("arch and heart reach the sides of their box", async () => {
+    for (const shape of ["arch", "heart"]) for (const [w, h] of [[80, 120], [160, 60]]) {
+      const canvas = preview(await engine.render(element("new", "shape", { shape, fill: "#000" }, { w, h }), kinds, 2));
+      const data = bytes(canvas), W = canvas.width, H = canvas.height, inked = (x, y) => data[(y * W + x) * 4 + 3] > 0;
+      const any = (count, test) => Array.from({ length: count }, (_, i) => i).some(test);
+      assert(any(W, x => inked(x, 0)) && any(W, x => inked(x, H - 1)) && any(H, y => inked(0, y)) && any(H, y => inked(W - 1, y)), `${shape} of ${w} by ${h} leaves a side empty`);
+      if (shape === "arch") assert(inked(0, H - 1) && inked(W - 1, H - 1) && !inked(0, 0) && !inked(W - 1, 0), "the arch has no flat foot or no round top");
+    }
+    return { detail: "two boxes each" };
+  });
+  // An effect with padding gives the same drawing more room. Ink that shows up only then was cut off before. The trip through
+  // the effect can round a few pixels, so a loss of less than one full pixel is let through.
+  await check("outlines of the new shapes are not cut off", async () => {
+    const roomy = { ...kinds, room: { id: "room", type: "effect", pad: 60, code: "await null;" } };
+    const inked = async (shape, w, h, fx) => {
+      const result = await engine.render(element("whole", "shape", { shape, fill: "none", stroke: "#111", strokeW: 12 }, { w, h, fx }), roomy, 1);
+      assert(!result.note && (!fx.length || result.pad > 60), result.note || "the effect gave no room");
+      const canvas = preview(result);
+      return bytes(canvas).reduce((sum, value, i) => sum + (i % 4 === 3 ? value : 0), 0);
+    };
+    for (const shape of ["arch", "heart"]) for (const [w, h] of [[120, 120], [70, 160], [200, 60]]) {
+      const [tight, wide] = [await inked(shape, w, h, []), await inked(shape, w, h, [{ id: "room", kind: "room", p: {} }])];
+      assert(Math.abs(wide - tight) < 255, `${shape} of ${w} by ${h} loses ${Math.round((wide - tight) / 255)} pixels of ink`);
+    }
+    return { detail: "three boxes each" };
+  });
+  // The shipped effects, on a picture with room around it and a see-through edge.
+  const withFx = async (fx, scale = 1, extra = {}) => {
+    const el = element("fx", "image", { src: chart.toDataURL(), mask: "star" }, { w: 121, h: 90, fx: fx.map((one, i) => ({ id: `fx${i}`, ...one })), ...extra });
+    const result = await engine.render(el, { ...KINDS, ...kinds }, scale);
+    assert(!result.note, result.note);
+    return preview(result);
+  };
+  await check("flip mirrors the element and the room around it", async () => {
+    // The shadow falls to one side, so its padding is part of what turns over.
+    const shadow = { kind: "shadow", p: { x: 40, y: 20, blur: 6 } };
+    const plain = await withFx([shadow]);
+    let last;
+    for (const [across, down] of [[true, false], [false, true], [true, true]]) {
+      const turned = document.createElement("canvas");
+      turned.width = plain.width; turned.height = plain.height;
+      const ctx = turned.getContext("2d");
+      ctx.setTransform(across ? -1 : 1, 0, 0, down ? -1 : 1, across ? plain.width : 0, down ? plain.height : 0);
+      ctx.drawImage(plain, 0, 0);
+      const { most, count } = difference(last = await withFx([shadow, { kind: "flip", p: { across, down } }]), turned);
+      assert(!count, `${count} pixels differ, by up to ${most}`);
+    }
+    return { detail: "across, down and both, no pixel differs", canvas: last };
+  });
+  await check("adjust at zero changes nothing", async () => {
+    const { count } = difference(await withFx([{ kind: "adjust", p: {} }], 2), await withFx([], 2));
+    assert(!count, `${count} pixels differ`);
+    return { detail: "no pixel differs" };
+  });
+  await check("adjust matches the CSS filters", async () => {
+    // Safari has no canvas filter to compare with.
+    const plain = await withFx([]), filtered = document.createElement("canvas"), ctx = filtered.getContext("2d");
+    if (!("filter" in ctx)) return { detail: "not compared, because this browser has no canvas filter" };
+    filtered.width = plain.width; filtered.height = plain.height;
+    let worst = 0, last;
+    for (const [id, filter] of [["light", "brightness"], ["contrast", "contrast"], ["colour", "saturate"]]) for (const value of [-1, -0.4, 0.3, 1]) {
+      ctx.clearRect(0, 0, filtered.width, filtered.height);
+      ctx.filter = `${filter}(${1 + value})`;
+      ctx.drawImage(plain, 0, 0);
+      last = await withFx([{ kind: "adjust", p: { [id]: value } }]);
+      // Nearly clear pixels hold too little colour to compare, so look at the solid ones.
+      const one = bytes(last), two = bytes(filtered);
+      for (let i = 0; i < one.length; i += 4) if (one[i + 3] === 255) worst = Math.max(worst, ...[0, 1, 2].map(k => Math.abs(one[i + k] - two[i + k])));
+    }
+    assert(worst <= 2, `a channel differs by ${worst}`);
+    return { detail: `three filters at four values, within ${worst} of 255`, canvas: last };
+  });
+  await check("adjust time on 1080 by 1350", async () => {
+    // Time the program inside its worker, reading and writing the pixels included, and send the time out as a note.
+    const timed = { ...KINDS.adjust, id: "timed", code: `const at = performance.now();\n${KINDS.adjust.code}\nthrow Error("took " + (performance.now() - at));` };
+    const times = [];
+    for (let i = 0; i < 7; i++) {
+      const el = element("timed", "image", { src: chart.toDataURL() }, { w: 1080, h: 1350, fx: [{ id: "t", kind: "timed", p: { light: 0.2, contrast: 0.3, colour: 0.4, warm: 0.2, fade: 0.1 } }] });
+      const result = await engine.render(el, { ...kinds, timed }, 1);
+      result.bitmap.close();
+      times.push(Number(/took ([\d.]+)/.exec(result.note)[1]));
+    }
+    times.sort((a, b) => a - b);
+    assert(times[3] < 60, `${times[3].toFixed(1)} ms in the middle`);
+    return { detail: `${times[0].toFixed(1)} ms at best, ${times[3].toFixed(1)} ms in the middle, ${times[6].toFixed(1)} ms at worst` };
+  });
+
+  // Crop with web/crop.js and draw both frames on a page: inside the smaller frame the picture has to be the same.
+  await check("a crop leaves the picture where it was", async () => {
+    const size = { w: chart.width, h: chart.height };
+    const before = element("crop", "image", { src: chart.toDataURL(), fit: "contain", zoom: 1 }, { x: 40, y: 30, w: 240, h: 200 });
+    const wear = (el, set) => ({ ...el, ...Object.fromEntries(Object.entries(set).filter(([key]) => !key.includes("."))),
+      p: { ...el.p, ...Object.fromEntries(Object.entries(set).filter(([key]) => key.startsWith("p.")).map(([key, value]) => [key.slice(2), value])) } });
+    const start = wear(before, cropStart(before, size));
+    const after = wear(start, cropFrame(start, size, "se", -90, -50));
+    const [one, two, three] = [await engine.exportPage({ w: 320, h: 260, els: [before] }, kinds, 1),
+      await engine.exportPage({ w: 320, h: 260, els: [start] }, kinds, 1), await engine.exportPage({ w: 320, h: 260, els: [after] }, kinds, 1)];
+    assert(!difference(one, two).count, "starting the crop moved the picture");
+    const [was, now] = [bytes(two), bytes(three)];
+    let inside = 0, wrong = 0;
+    for (let i = 0; i < now.length; i += 4) if (now[i + 3] === 255) { inside++; if ([0, 1, 2].some(k => Math.abs(now[i + k] - was[i + k]) > 1)) wrong++; }
+    assert(inside === after.w * after.h && !wrong, `${wrong} of ${inside} pixels moved`);
+    return { detail: `${inside} pixels in the smaller frame, all in place`, canvas: three };
+  });
+  engine.dispose();
+  window.__results = results;
+  status.textContent = `${results.filter(result => result.ok).length} of ${results.length} checks passed`;
+</script>
+</html>

@@ -1,0 +1,356 @@
+// Draws pages for agents. A design is drawn by web/engine.js, which needs a browser, so the server keeps one process with a web
+// view in no window ("desma draw", server/draw.m) and gives it one request after another. routes.blood adds requests and hints,
+// process.blood calls renderer_tick and renderer_warm on each turn of its loop and ends the process with the server.
+// finder.blood answers its held connections with finish_drawing.
+//
+// The page in that process holds one stream open. The stream carries only the number of a request. The page fetches what the
+// request is about, draws it (web/draw.js) and puts the answer under the same number.
+namespace server
+
+// How long the process may be silent after it was started or asked, how long it may take for one request in all, and how long it
+// stays when nobody asks for anything.
+pub const SILENT_MS: u64 = 20000
+priv const LONGEST_MS: u64 = 300000
+pub const RENDERER_IDLE_MS: u64 = 120000
+pub const WARM_PAUSE_MS: u64 = 30000
+priv const WARM_DELAY_MS: u64 = 25
+priv const WARM_KEEP_MS: u64 = 1000
+priv const DRAW_TRIES: u64 = 2
+
+pub struct Renderer {
+    pub child: std.sys.IoChild
+    // Only the page that knows this gets the requests.
+    pub key: str
+    pub code: str
+    pub conn: Option<http.ConnId> = .None
+    // The stream of this process has closed, so it is of no use any more.
+    pub gone: bool = false
+    pub started: u64
+    pub warming: bool
+    pub used: u64
+    pub said: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// MCP captures its drawing on the input loop, then a worker takes the answer on a separate socket.
+pub struct PlannedDrawing {
+    pub job: str
+    pub who: Session
+    pub design: str
+    pub link: str
+    pub until: u64
+}
+
+pub struct Drawing {
+    pub id: str
+    pub requester: http.ConnId
+    // The request with the whole design in it, as the design was when the request arrived.
+    pub job: str
+    // Answer with the picture alone, without the line of facts before it.
+    pub bare: bool = false
+    pub sent: bool = false
+    pub began: u64 = 0
+    pub due: u64 = 0
+    pub tries: u64 = 0
+}
+
+// The typefaces that a design's brand keeps as files. A brand that is missing or broken has none to give.
+priv fn brand_fonts(mut s: Server, id: str, design: std.json.Cursor) -> str needs { std.sys.Fs, Native } fails { std.json.Bad } {
+    let brand = if is_brand(id) { id.clone() } else { design.opt_str("brand")? ?? "" }
+    if !is_brand(brand) { return "[]" }
+    let record = if s.designs.contains(brand) { "" } else { (try read_design(s.root, brand)).ok() ?? return "[]" }
+    (try js("fonts", [brand, move record])).ok() ?? "[]"
+}
+
+priv fn number_field(value: std.json.Cursor, name: str, usual: f64, least: f64, most: f64) -> f64 fails { Refused, std.json.Bad } {
+    let number = value.f64_or(name, usual)?
+    if !(number >= least && number <= most) { fail Refused { status: 400, message: "Give $name as a number from ${side(least)} to ${side(most)}." } }
+    number
+}
+
+// What to draw, checked and written afresh, so that the page gets only the fields it knows.
+pub fn drawing_job(mut s: Server, id: str, value: std.json.Cursor) -> str needs { std.sys.Fs, Native } fails { Refused, std.json.Bad } {
+    let bytes = std.bytes.of_str(design_js("state", [id.clone()])?)
+    let design = std.json.Cursor.new(bytes).field("design")?
+    let fonts = brand_fonts(mut s, id, design)?
+    let page = value.str_or("page", "")?
+    let place = if page.is_empty() { "null" } else { quoted(page) }
+    let what = match value.str_or("do", "picture")? {
+        "picture" => {
+            if page.is_empty() { fail Refused { status: 400, message: "Give the ID of a page, or all." } }
+            let crop = "null"
+            if value.opt_field("crop")? is .Some(given) && given.kind()? == .Array {
+                let sides: Vec<str> = []
+                while given.next_elem()? is .Some(item) { sides.push(std.json.encode(item.as_f64()?)) }
+                if sides.len() != 4 || given_side(value, 2)? <= 0.0 || given_side(value, 3)? <= 0.0 {
+                    fail Refused { status: 400, message: "Give the crop as X,Y,W,H in page pixels." }
+                }
+                crop = "[${std.text.join(sides, ",")}]"
+            }
+            "\"do\":\"picture\",\"width\":${side(number_field(value, "width", 1200.0, 1.0, 4096.0)?)},\"crop\":$crop"
+        }
+        "export" => {
+            let kind = value.str_or("type", "")?
+            if kind != "png" && kind != "jpg" && kind != "pdf" && kind != "zip" { fail Refused { status: 400, message: "Give type as png, jpg, pdf or zip." } }
+            "\"do\":\"export\",\"type\":\"$kind\",\"scale\":${std.json.encode(number_field(value, "scale", 1.0, 0.01, 20.0)?)},\"clear\":${value.bool_or("clear", false)?}"
+        }
+        _ => fail Refused { status: 400, message: "Give do as picture or export." }
+    }
+    "{$what,\"page\":$place,\"fonts\":$fonts,\"design\":${raw(design)?}}"
+}
+
+priv fn given_side(value: std.json.Cursor, i: u64) -> f64 fails { std.json.Bad } { value.field("crop")?.index(i)?.as_f64()? }
+
+// A page that belongs to no design, with the kinds it is drawn with. host.js checks both as it does for a template.
+// `brand` names the brand whose typefaces the page is set in.
+pub fn page_job(mut s: Server, value: std.json.Cursor) -> str needs { std.sys.Fs, Native } fails { Refused, std.json.Bad } {
+    let page = value.field("page")?
+    let kinds = if value.opt_field("kinds")? is .Some(given) { raw(given)? } else { "{}" }
+    let brand = value.str_or("brand", "")?
+    let fonts = if valid_id(brand) { brand_fonts(mut s, brand, value)? } else { "[]" }
+    let design = design_js("keep", ["Page", raw(page)?, kinds])?
+    "{\"do\":\"picture\",\"page\":${quoted(page.field("id")?.as_str()?)},\"width\":${side(number_field(value, "width", 1200.0, 1.0, 4096.0)?)},\"crop\":null,\"fonts\":$fonts,\"design\":$design}"
+}
+
+// Put a request at the end of the line. Its connection stays open until the answer is there.
+pub fn ask_drawing(mut s: Server, move job: str, bare: bool, conn: http.ConnId) -> () needs { std.sys.Random } fails { Refused } {
+    if s.drawings.len() >= 64 { fail Refused { status: 429, message: "Too many pictures are being drawn. Wait for some of them." } }
+    s.drawings.push(Drawing { id: random_hex(16)?, requester: conn, job: move job, bare })
+}
+
+// The plan is built only from the current design and checked draw options. The worker can claim it once.
+pub fn plan_drawing(mut s: Server, id: str, who: Session, conn: http.ConnId, move job: str) -> str
+needs { std.sys.Random } fails { Refused } {
+    if who.key.is_empty() { fail Refused { status: 403, message: "Send the MCP session for this drawing." } }
+    if s.planned.len() >= 64 { fail Refused { status: 429, message: "Too many pictures are being drawn. Wait for some of them." } }
+    let ticket = random_hex(16)?
+    let link = ""
+    for call in s.link_calls { if call.conn == conn && call.design == id { link = call.link.clone() } }
+    s.planned.insert(ticket.clone(), PlannedDrawing { job: move job, who: who.clone(), design: id.clone(), link, until: s.now + 30000 })
+    ticket
+}
+
+pub fn claim_drawing(mut s: Server, ticket: str, who: Session, conn: http.ConnId) -> ()
+needs { std.sys.Random, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let plan = s.planned.get_cloned(ticket) ?? fail Refused { status: 404, message: "The drawing request is gone. Ask for it again." }
+    if plan.who.key != who.key || plan.who.owner != who.owner || plan.until <= s.now {
+        fail Refused { status: 404, message: "The drawing request is gone. Ask for it again." }
+    }
+    let _ = s.planned.remove(ticket)
+    ask_drawing(mut s, plan.job.clone(), false, conn)?
+    extend_link(mut s, plan.design, plan.link, conn)
+}
+
+// Raw SSE and binary answers use the same connection queue and flush before closing.
+pub fn finish_drawing(mut s: Server, requester: http.ConnId, move reply: http.Response, date: [u8]) {
+    let bytes = std.bytes.Bytes.new()
+    write_reply(mut bytes, move reply, date, true)
+    s.outbox.push(Delivery { conn: requester, bytes: move bytes, finish: true })
+}
+
+// Start the process. The entry code opens the page once and the fragment gives only that page the key for work.
+priv fn start_renderer(mut s: Server, warming: bool) -> () needs { std.sys.Process, std.sys.Random, Native } fails { Refused, std.sys.IoError } {
+    let key = random_hex(16)?
+    // Tests put a program of their own in its place. Only the environment of the server names one, never a request.
+    let program = if s.draw.is_empty() { executable()? } else { s.draw.clone() }
+    let code = entry_code(mut s, "/draw.html")?
+    // A start that already has a picture can use that work to bring up the canvas.
+    let prepare = if warming { "&warm=1" } else { "" }
+    let url = "${address(s.port)}/enter?code=$code#key=$key$prepare"
+    let args: Vec<str> = if s.draw.is_empty() { ["draw", url] } else { [url] }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = try { std.sys.spawn_io(std.sys.Command { program, args, cwd: s.root.clone(), env: .None, stdout: .Capture, stderr: .Capture,
+        timeout_ns: 0 }, options)? } catch {
+        err => {
+            let _ = s.codes.remove(code)
+            fail err
+        }
+    }
+    s.renderers.push(Renderer { child: move child, key, code, started: s.now, warming, used: s.now })
+}
+
+// Take the process out and end it with everything it started. WebKit's own processes end when it does.
+pub fn end_renderer(mut s: Server) needs { std.sys.Process } {
+    while !s.renderers.is_empty() {
+        let old = s.renderers.remove(0) catch { std.NotFound { .. } => return }
+        let Renderer { child, code, .. } = move old
+        let _ = s.codes.remove(code)
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+// The last line the process wrote. When it ends by itself, that line says why.
+priv fn parting_line(said: std.bytes.Bytes) -> str {
+    last_words(said.view_of())
+}
+
+// Whether the process has ended. It has nothing to say while it works, but a full pipe would stop it, so read what there is.
+priv fn renderer_ended(mut r: Renderer) -> bool needs { std.sys.Process } {
+    for _ in 0..16u64 {
+        if (r.child.read_stderr_within(mut r.said, 0) ?? 0) == 0 { break }
+        if r.said.len() > 16384 { r.said.consume(r.said.len() - 4096) }
+    }
+    let ignored = std.bytes.Bytes.new()
+    let _ = try r.child.read_stdout_within(mut ignored, 0)
+    r.gone || (r.child.try_wait() ?? .None).is_some()
+}
+
+// One turn: see whether the process is still well, give it the first request, and end it when nobody has needed it for a while.
+pub fn renderer_tick(mut s: Server, date: [u8]) needs { std.sys.Process, std.sys.Random, Native } {
+    if s.stop { return }
+    let why = ""
+    let failed = false
+    let warming = false
+    if !s.renderers.is_empty() {
+        if renderer_ended(mut s.renderers[0]) {
+            why = parting_line(s.renderers[0].said)
+            failed = true
+        } else if s.renderers[0].conn.is_none() && s.now >= s.renderers[0].started + SILENT_MS { failed = true }
+        else if !s.drawings.is_empty() && s.drawings[0].due != 0 && s.now >= s.drawings[0].due { failed = true }
+        if failed {
+            warming = s.renderers[0].warming
+            if warming { s.draw_warm_after = s.now + WARM_PAUSE_MS }
+            end_renderer(mut s)
+        }
+    }
+    if s.draw_hint && !s.renderers.is_empty() && s.now >= s.renderers[0].used + WARM_KEEP_MS {
+        s.renderers[0].used = s.now
+    }
+    if s.drawings.is_empty() {
+        if !s.renderers.is_empty() && s.now >= s.renderers[0].used + s.draw_idle_ms { end_renderer(mut s) }
+        return
+    }
+    // The first request in the line was the one in hand, unless it has only just come. It is tried once more, by a new process.
+    if failed && s.drawings[0].due != 0 {
+        // A speculative start that never became ready does not use up a drawing's own tries.
+        if !warming { s.drawings[0].tries += 1 }
+        s.drawings[0].sent = false
+        s.drawings[0].began = 0
+        s.drawings[0].due = 0
+        if s.drawings[0].tries >= DRAW_TRIES {
+            let given_up = s.drawings.remove(0) catch { std.NotFound { .. } => return }
+            finish_drawing(mut s, given_up.requester, error_reply(503, if why.is_empty() { "The picture could not be drawn in two tries. Ask for it again." } else { why }), date)
+            if s.drawings.is_empty() { return }
+        }
+    }
+    if s.renderers.is_empty() {
+        s.drawings[0].due = s.now + SILENT_MS
+        let started = true
+        try { start_renderer(mut s, false)? } catch { _ => started = false }
+        if !started {
+            let given_up = s.drawings.remove(0) catch { std.NotFound { .. } => return }
+            finish_drawing(mut s, given_up.requester, error_reply(503, "The program that draws could not be started. Check that desma is still in its place."), date)
+        }
+        return
+    }
+    // The request that waited for the process to start may have been withdrawn. The next one waits just as long.
+    if s.drawings[0].due == 0 { s.drawings[0].due = s.now + SILENT_MS }
+    if s.renderers[0].conn is .Some(conn) && !s.drawings[0].sent {
+        s.drawings[0].sent = true
+        s.drawings[0].began = s.now
+        s.drawings[0].due = s.now + SILENT_MS
+        s.renderers[0].used = s.now
+        let data = "{\"id\":${quoted(s.drawings[0].id)}}"
+        event_to(mut s, conn, "draw", data, false)
+    }
+}
+
+// Give the client's command a turn to finish after its reply. The next deadline starts the child outside that burst.
+pub fn renderer_warm(mut s: Server) needs { std.sys.Process, std.sys.Random, Native } {
+    if !s.draw_hint && s.draw_warm_at == 0 { return }
+    s.draw_hint = false
+    if s.stop || !s.drawings.is_empty() || !s.renderers.is_empty() || s.now < s.draw_warm_after {
+        s.draw_warm_at = 0
+        return
+    }
+    if s.draw_warm_at == 0 { s.draw_warm_at = s.now + WARM_DELAY_MS }
+    if s.now < s.draw_warm_at { return }
+    s.draw_warm_at = 0
+    let started: Option<()> = try start_renderer(mut s, true)
+    if started.is_none() { s.draw_warm_after = s.now + WARM_PAUSE_MS }
+}
+
+// The page of the process that was started last asks for work.
+pub fn attach_renderer(mut s: Server, key: str, conn: http.ConnId) -> () fails { Refused } {
+    if s.renderers.is_empty() || s.renderers[0].key != key || s.renderers[0].conn.is_some() {
+        fail Refused { status: 404, message: "This page belongs to desma. Run desma picture to draw a page." }
+    }
+    s.renderers[0].conn = .Some(conn)
+    s.renderers[0].warming = false
+    s.draw_warm_after = 0
+}
+
+pub fn drawing_text(s: Server, id: str) -> str fails { Refused } {
+    let .Some(i) = s.drawings.find_index { item => item.id == id } else { fail Refused { status: 404, message: "Nobody waits for this picture any more." } }
+    s.drawings[i].job.clone()
+}
+
+// The page says that it is still at work. A request that never ends is given up all the same.
+pub fn drawing_beat(mut s: Server) {
+    if !s.drawings.is_empty() && s.drawings[0].sent && s.now < s.drawings[0].began + LONGEST_MS { s.drawings[0].due = s.now + SILENT_MS }
+}
+
+// The answer is a line of JSON with the facts and then the file, or plain words when the page could not be drawn.
+pub fn answer_drawing(mut s: Server, id: str, content: str, body: [u8], date: [u8]) -> () fails { Refused, std.Malformed, std.json.Bad } {
+    let .Some(i) = s.drawings.find_index { item => item.id == id } else { fail Refused { status: 404, message: "Nobody waits for this picture any more." } }
+    let reply = if content.starts_with("text/plain") { error_reply(422, std.text.from_utf8_slice(body)?) } else {
+        let end = std.bytes.find_byte_opt(body, '\n') ?? fail Refused { status: 400, message: "Send the facts in one line and then the file." }
+        let kind = std.json.Cursor.new(body[0..end]).field("type")?.as_str()?
+        if s.drawings[i].bare { http.Response.bytes(200, body[end + 1..body.len].to_vec()).with_content_type(kind) }
+        else { http.Response.bytes(200, body.to_vec()).with_content_type("application/x-desma-drawing") }
+    }
+    let done = s.drawings.remove(i) catch { std.NotFound { .. } => return }
+    if !s.renderers.is_empty() { s.renderers[0].used = s.now }
+    finish_drawing(mut s, done.requester, move reply, date)
+}
+
+// End a withdrawn active job with its process. A completed reply has already been removed, so ordinary CLI exits
+// still leave a warm renderer available for the next request.
+pub fn drawing_disconnected(mut s: Server, conn: http.ConnId) {
+    // A picture can withdraw before a speculative start is ready. That process can still serve the next picture.
+    if !s.drawings.is_empty() && !s.renderers.is_empty() && !s.renderers[0].warming &&
+        s.drawings[0].requester == conn && s.drawings[0].due != 0 {
+        s.renderers[0].gone = true
+    }
+    while (s.drawings.find_index { item => item.requester == conn }) is .Some(i) { let _ = s.drawings.remove(i) catch { std.NotFound { .. } => return } }
+    if !s.renderers.is_empty() && s.renderers[0].conn == .Some(conn) { s.renderers[0].gone = true }
+}
+
+// Terminal colours and cursor movements begin with an escape byte. Leave them out, whichever of the two forms they have.
+priv fn uncoloured(line: str) -> str {
+    let plain = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) != 27 {
+            plain.push_byte(line.byte(i))
+            i += 1
+            continue
+        }
+        let form = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        i += 2
+        if form == '[' {
+            // A letter or one of a few signs ends it.
+            while i < line.len() && !(line.byte(i) >= 0x40 && line.byte(i) <= 0x7E) { i += 1 }
+            i += 1
+        } else if form == ']' {
+            // A bell, or an escape with a backslash, ends it.
+            while i < line.len() && line.byte(i) != 7 && line.byte(i) != 27 { i += 1 }
+            i += if i < line.len() && line.byte(i) == 27 { 2 } else { 1 }
+        }
+    }
+    plain.into_str_lossy()
+}
+
+// What a program says last before it fails is usually the reason. Lines without a letter are rulers and blank space.
+pub fn last_words(bytes: [u8]) -> str {
+    let lines = std.text.from_utf8_lossy(bytes).replace("\r", "\n").split("\n")
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = uncoloured(lines[i])
+        for c in line.chars() {
+            if std.text.is_alphabetic(c) { return cut(line.trim(), 300) }
+        }
+    }
+    ""
+}

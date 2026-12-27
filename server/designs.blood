@@ -1,0 +1,516 @@
+// Keeps open replicas and their save deadlines. HTTP routes and the reactor call this module.
+namespace server
+
+pub struct Design {
+    pub due: u64 = 0
+    // Someone changed it since it was opened, so its history has steps that can be taken back.
+    pub changed: bool = false
+    pub first_dirty: u64 = 0
+    pub unobserved: u64
+    pub windows: u64 = 0
+}
+
+pub struct Window {
+    pub conn: http.ConnId
+    pub design: str
+    pub client: str
+}
+
+// Pending wire frames are drained by the reactor in dispatch order.
+pub struct Delivery {
+    pub conn: http.ConnId
+    pub bytes: std.bytes.Bytes
+    pub finish: bool = false
+}
+
+// A one-time address: how long it can be used, and the page it leads to.
+pub struct Entry {
+    pub until: u64
+    pub to: str
+}
+
+pub struct Server {
+    pub root: str
+    pub web: str
+    pub port: u16
+    pub token: str
+    pub build: str = ""
+    pub now: u64 = 0
+    pub last_request: u64 = 0
+    pub stop: bool = false
+    pub stay: bool = false
+    pub designs: Map<str, Design> = Map.new()
+    pub windows: Vec<Window> = []
+    pub homes: Vec<http.ConnId> = []
+    pub codes: Map<str, Entry> = Map.new()
+    pub drawings: Vec<Drawing> = []
+    pub planned: Map<str, PlannedDrawing> = Map.new()
+    // The process that draws them, or nothing while nobody asks.
+    pub renderers: Vec<Renderer> = []
+    // Routes leave one hint for the reactor. A failed start puts only speculative work on pause.
+    pub draw_hint: bool = false
+    pub draw_warm_at: u64 = 0
+    pub draw_warm_after: u64 = 0
+    pub draw_idle_ms: u64 = RENDERER_IDLE_MS
+    // A program that stands in for "desma draw", from DESMA_DRAW.
+    pub draw: str = ""
+    // The processes that look for pictures, and what the last lists of results named.
+    pub finders: Vec<Finder> = []
+    pub lists: Vec<PhotoList> = []
+    // A program that stands in for "desma find", from DESMA_FIND.
+    pub find: str = ""
+    // The shared Google Fonts workers and the index of URLs named by sheets on disk.
+    pub font_worker: str = ""
+    pub font_jobs: Vec<FontJob> = []
+    pub font_queue: Vec<FontRequest> = []
+    pub font_sources: Map<str, FontSource> = Map.new()
+    pub font_failures: Map<str, FontFailure> = Map.new()
+    pub font_indexed: bool = false
+    pub font_sweep: u64 = 0
+    // Whether there is a newer version: what update.json says, the process that asks, and when the first look is due.
+    pub update_note: Option<UpdateNote> = .None
+    pub update_jobs: Vec<UpdateJob> = []
+    pub update_from: u64 = 0
+    pub update_off: bool = false
+    // A program that stands in for "desma update-worker", from DESMA_UPDATE.
+    pub update_worker: str = ""
+    // The pictures to cut out, and the process at work on one of them.
+    pub cuts: Vec<Cut> = []
+    pub cutters: Vec<Cutter> = []
+    // A program that stands in for "desma cut-out-worker", from DESMA_CUT.
+    pub cutter: str = ""
+    // The websites, kits and guidelines that were asked for, each with its process once its turn has come.
+    pub kits: Vec<KitJob> = []
+    // A program that stands in for "desma work", from DESMA_WORK.
+    pub work: str = ""
+    pub outbox: Vec<Delivery> = []
+    pub closing: Vec<http.ConnId> = []
+    pub last_home: str = ""
+    pub known_designs: Map<str, KnownDesign> = Map.new()
+    pub known_brands: Map<str, KnownBrand> = Map.new()
+    pub known_templates: Map<str, KnownTemplate> = Map.new()
+    pub check_home: u64 = 0
+    pub next_home: u64 = 0
+    pub links: Map<str, Vec<SessionLink>> = Map.new()
+    // Client name and app pairs already recorded by a link in this server process.
+    pub client_apps: Map<str, bool> = Map.new()
+    // When to write the links of a design whose file is behind, by the design's ID.
+    pub links_due: Map<str, u64> = Map.new()
+    pub link_calls: Vec<LinkCall> = []
+    pub uploads: Map<str, UploadLink> = Map.new()
+    pub waits: Vec<CommentWait> = []
+}
+
+pub fn design_js(method: str, args: Vec<str>) -> str needs { Native } fails { Refused } {
+    try { js(method, args)? } catch {
+        BridgeError { message } => fail Refused { status: 400, message }
+    }
+}
+
+// What to say about an ID that names nothing.
+pub fn not_found(id: str) -> Refused {
+    let message = match type_of(id) {
+        "brand" => "Brand is missing. Run desma brands to find it."
+        "template" => "Template is missing. Run desma template list to find it."
+        _ => "Design is missing. Run desma list to find it."
+    }
+    Refused { status: 404, message }
+}
+
+pub fn unreadable(id: str) -> Refused {
+    Refused { status: 422, message: "The ${type_of(id)} file could not be read. Inspect ${type_of(id)}.json." }
+}
+
+// Reject a symlinked design directory before opening even its metadata.
+pub fn read_design(root: str, id: str) -> str needs { std.sys.Fs } fails { Refused } {
+    if !valid_id(id) || !directory(design_dir(root, id)) { fail not_found(id) }
+    try { stored_text(design_file(root, id))? } catch {
+        _ => fail unreadable(id)
+    }
+}
+
+pub fn open_design(mut s: Server, id: str) -> () needs { std.sys.Fs, Native } fails { Refused } {
+    if s.designs.get_cloned(id) is .Some(meta) {
+        // Every request counts as a use, so a design an agent works on without a window stays open with its history.
+        meta.unobserved = s.now
+        s.designs.insert(id.clone(), move meta)
+        return
+    }
+    let record = read_design(s.root, id)?
+    try { let _ = js("open", [id.clone(), move record])? } catch {
+        BridgeError { .. } => fail unreadable(id)
+    }
+    s.designs.insert(id.clone(), Design { unobserved: s.now })
+}
+
+// Publish the dirty record through an atomic write. Keep the deadlines on failure.
+pub fn save_design(mut s: Server, id: str) -> () needs { std.sys.Fs, Native } fails { Refused, std.sys.IoError } {
+    let .Some(meta) = s.designs.get_cloned(id) else { return }
+    if meta.due == 0 { return }
+    if !directory(design_dir(s.root, id)) {
+        fail Refused { status: 500, message: "The design folder is missing. Restore it before saving." }
+    }
+    let record = design_js("record", [id.clone()])?
+    durable(design_file(s.root, id), std.bytes.of_str(record))?
+    meta.due = 0
+    meta.first_dirty = 0
+    s.designs.insert(id.clone(), move meta)
+}
+
+pub fn save_all(mut s: Server) -> bool needs { std.sys.Fs, Native } {
+    let all = s.designs.keys_view().to_vec()
+    let ok = true
+    for id in all {
+        let saved: Option<()> = try save_design(mut s, id)
+        if saved.is_none() { ok = false }
+    }
+    ok
+}
+
+// Save and close a record that was only opened for one request.
+pub fn close_design(mut s: Server, id: str) -> () needs { std.sys.Fs, Native } fails { Refused, std.sys.IoError } {
+    save_design(mut s, id)?
+    let _ = design_js("close", [id.clone()])?
+    let _ = s.designs.remove(id)
+}
+
+pub fn check_name(name: str, id: str) -> () fails { Refused } {
+    if name.trim().is_empty() || name.len() > 512 {
+        fail Refused { status: 400, message: "Give the ${type_of(id)} a name of 1 to 512 bytes." }
+    }
+}
+
+// Build the initial record in the shared host before publishing its directory. A brand or a template differs only in its ID
+// and place, so `prefix` is all that is said about it: BRAND, TEMPLATE, or nothing for a design.
+pub fn create_design(mut s: Server, name: str, design: str, comments: str, prefix: str = "") -> str
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Native } fails { Refused, std.sys.IoError } {
+    check_name(name, prefix)?
+    let id = "$prefix${slug(name, if prefix.is_empty() { 72 } else { 71 - prefix.len() })}-${random_hex(3)?}"
+    let path = design_dir(s.root, id)
+    let at = wall_ms()
+    // The host replaces the name so records and editor titles agree, even for incoming designs.
+    let record = "{\"v\":1,\"id\":${quoted(id)},\"name\":${quoted(name)},\"at\":$at,\"rev\":0,\"design\":$design,\"comments\":$comments}"
+    let _ = design_js("open", [id.clone(), move record])?
+    defer { let _ = try js("close", [id.clone()]) }
+    let normalized = design_js("record", [id.clone()])?
+    if std.sys.Fs.exists("${s.root}/removed/$id")? {
+        fail Refused { status: 409, message: "An ID collided with a removed design. Try creating it again." }
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    durable(design_file(s.root, id), std.bytes.of_str(normalized))?
+    id.clone()
+}
+
+// Wrap event data once and enqueue it for a recipient by generation-aware connection ID.
+pub fn event_bytes(event: str, data: str) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    http.write_sse_event(mut frame, .Some(event.clone()), .None, data, .None)
+    frame
+}
+
+pub fn event_to(mut s: Server, conn: http.ConnId, event: str, data: str, finish: bool = false) {
+    s.outbox.push(Delivery { conn, bytes: event_bytes(event, data), finish })
+}
+
+pub fn broadcast_run(mut s: Server, id: str, client: str, response: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(response)
+    let value = std.json.Cursor.new(bytes)
+    let rev = value.field("rev")?.as_u64()?
+    let commands = raw(value.field("commands")?)?
+    let results = raw(value.field("results")?)?
+    if commands != "[]" && s.designs.get_cloned(id) is .Some(meta) {
+        if meta.due == 0 { meta.first_dirty = s.now }
+        meta.changed = true
+        meta.due = std.num.min(s.now + 500, meta.first_dirty + 5000)
+        s.designs.insert(id.clone(), move meta)
+        if !s.waits.is_empty() && commands.contains("\"do\":\"talk.") { changed_comments(mut s, id) }
+        let event = "{\"rev\":$rev,\"client\":${quoted(client)},\"commands\":$commands}"
+        let windows = s.windows.clone()
+        for window in windows {
+            if window.design == id { event_to(mut s, window.conn, "run", event) }
+        }
+    }
+    "{\"rev\":$rev,\"results\":$results}"
+}
+
+pub fn attach(mut s: Server, id: str, client: str, conn: http.ConnId) {
+    if s.designs.get_cloned(id) is .Some(meta) {
+        meta.windows += 1
+        s.designs.insert(id.clone(), move meta)
+    }
+    s.windows.push(Window { design: id.clone(), client: client.clone(), conn })
+}
+
+pub fn disconnect(mut s: Server, conn: http.ConnId) needs { Native, std.sys.Fs, std.sys.Clock } {
+    s.homes = s.homes.filter { item => item != conn }
+    s.check_home = 1
+    let index = s.windows.find_index { item => item.conn == conn }
+    if index is .Some(i) {
+        let window = s.windows[i].clone()
+        s.windows = s.windows.filter { item => item.conn != conn }
+        if s.designs.get_cloned(window.design) is .Some(meta) {
+            meta.windows -= 1
+            meta.unobserved = s.now
+            s.designs.insert(window.design.clone(), move meta)
+            // A reconnect with the same client ID can arrive before the old connection closes.
+            if !(s.windows.any { item => item.design == window.design && item.client == window.client }) {
+                if (try js("left", [window.design.clone(), window.client.clone()])) is .Ok(response) {
+                    let _ = try broadcast_run(mut s, window.design, window.client, response)
+                }
+            }
+        }
+    }
+    if !s.waits.is_empty() { s.waits = s.waits.filter { item => item.conn != conn } }
+    if !s.link_calls.is_empty() { end_links(mut s, conn, false) }
+    drawing_disconnected(mut s, conn)
+    finder_disconnected(mut s, conn)
+    font_disconnected(mut s, conn)
+    cut_disconnected(mut s, conn)
+    if !s.kits.is_empty() { kit_disconnected(mut s, conn) }
+}
+
+// List summaries use the open replica when present and inspect closed records in place.
+@derive(std.Json)
+pub struct Listing {
+    pub id: str
+    pub name: str
+    pub at: u64 = 0
+    pub pages: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub thumb: bool = false
+    pub open: u64 = 0
+    pub waiting: u64 = 0
+    pub linked: str = ""
+    pub path: str
+    pub broken: bool = false
+    pub brand: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Logo { pub src: str, pub ground: Option<str> = .None }
+
+// What web/brand.js finds in a brand, as host.js sends it.
+@derive(std.Json)
+priv struct BrandSummary {
+    name: str
+    at: u64 = 0
+    waiting: u64 = 0
+    colours: Vec<str> = []
+    font: Option<str> = .None
+    logo: Option<Logo> = .None
+    things: u64 = 0
+}
+
+@derive(std.Json)
+pub struct BrandListing {
+    pub id: str
+    pub name: str
+    pub at: u64 = 0
+    pub path: str
+    pub broken: bool = false
+    pub colours: Vec<str> = []
+    pub font: Option<str> = .None
+    pub logo: Option<Logo> = .None
+    pub things: u64 = 0
+    pub designs: u64 = 0
+    pub waiting: u64 = 0
+    pub linked: str = ""
+}
+
+// A closed record is read again only after its file has been replaced, so a list costs one lookup for each entry that has
+// not changed, and no brand has to stay open for it.
+pub struct KnownDesign { pub stamp: str, pub item: Listing }
+pub struct KnownBrand { pub stamp: str, pub item: BrandListing }
+pub struct KnownTemplate { pub stamp: str, pub item: TemplateLine }
+
+// A template in the list is its JSON as host.js wrote it, whole page included. `mark` stands for all of it when two lists are
+// compared, because pages can be long.
+pub struct TemplateLine { pub id: str, pub at: u64, pub json: str, pub mark: str }
+
+priv fn stamp(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) { return "${info.inode}:${info.len}:${info.modified.ns}" }
+    ""
+}
+
+priv fn summary(root: str, id: str, record: str, open: u64) -> Listing needs { std.sys.Fs } fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(record)
+    let value = std.json.Cursor.new(bytes)
+    let pages = value.field("design")?.field("pages")?
+    let first = pages.index(0)?
+    let dimensions = (first.u64_or("w", 0)?, first.u64_or("h", 0)?)
+    let count: u64 = 0
+    while pages.next_elem()?.is_some() { count += 1 }
+    let waiting: u64 = 0
+    if value.opt_field("comments")? is .Some(comments) {
+        while comments.next_elem()? is .Some(item) {
+            if item.bool_or("waiting", false)? && !item.bool_or("done", false)? { waiting += 1 }
+        }
+    }
+    let path = design_dir(root, id)
+    let at = value.field("at")?.as_u64()?
+    Listing { id: id.clone(), name: value.field("name")?.as_str()?, at,
+        pages: count, w: dimensions.0, h: dimensions.1, thumb: pictured(path, at), open, waiting, path,
+        brand: value.field("design")?.opt_str("brand")? }
+}
+
+// Whether a design's picture shows it as it is now. A design that an agent or a command made or changed while no window had it
+// open has none, or an older one, and the home page then draws it.
+fn pictured(folder: str, at: u64) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat("$folder/thumb.png")) is .Ok(info) { return info.kind == .File && info.modified.ns / 1000000 >= at.to_i64() }
+    false
+}
+
+pub fn list_designs(mut s: Server) -> Vec<Listing> needs { std.sys.Fs, std.sys.Clock, Native } fails { std.sys.IoError } {
+    let now = wall_ms()
+    let list: Vec<Listing> = []
+    let before = std.mem.take(mut s.known_designs)
+    for entry in std.sys.Fs.list("${s.root}/designs")? {
+        let id = entry.name
+        if entry.kind != .Dir || !valid_id(id) || is_brand(id) { continue }
+        let live = s.designs.contains(id)
+        let open = if s.designs.get_cloned(id) is .Some(meta) { meta.windows } else { 0 }
+        let mark = if live { "" } else { stamp(design_file(s.root, id)) }
+        if !mark.is_empty() && before.get_cloned(id) is .Some(known) && known.stamp == mark {
+            // The thumbnail is a file of its own and can arrive without a change to the record.
+            known.item.thumb = pictured(design_dir(s.root, id), known.item.at)
+            known.item.open = open
+            known.item.linked = newest_link(mut s, id, now)
+            list.push(known.item.clone())
+            s.known_designs.insert(id.clone(), move known)
+            continue
+        }
+        let record = if live { (try js("record", [id.clone()])).ok() ?? "" } else { (try read_design(s.root, id)).ok() ?? "" }
+        let item = try { summary(s.root, id, record, open)? } catch {
+            std.json.Bad { .. } => Listing { id: id.clone(), name: id.clone(), path: design_dir(s.root, id), broken: true }
+        }
+        item.linked = newest_link(mut s, id, now)
+        if !mark.is_empty() { s.known_designs.insert(id.clone(), KnownDesign { stamp: mark, item: item.clone() }) }
+        list.push(move item)
+    }
+    list.sort_by { a, b =>
+        if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { a.id.cmp(b.id) }
+    }
+    list
+}
+
+priv fn brand_summary(root: str, id: str, record: str) -> BrandListing needs { Native } fails { BridgeError, std.json.Bad } {
+    let line = std.bytes.of_str(js("brand", [id.clone(), record.clone()])?)
+    let found = std.json.decode_bytes<BrandSummary>(line)?
+    BrandListing { id: id.clone(), name: found.name, at: found.at, path: design_dir(root, id), colours: found.colours,
+        font: found.font, logo: found.logo, things: found.things, waiting: found.waiting }
+}
+
+priv fn broken_brand(root: str, id: str) -> BrandListing {
+    BrandListing { id: id.clone(), name: id.clone(), path: design_dir(root, id), broken: true }
+}
+
+// `designs` is the design list of the same moment, which says how many designs use each brand.
+pub fn list_brands(mut s: Server, designs: Vec<Listing>) -> Vec<BrandListing> needs { std.sys.Fs, std.sys.Clock, Native } fails { std.sys.IoError } {
+    let now = wall_ms()
+    let list: Vec<BrandListing> = []
+    let before = std.mem.take(mut s.known_brands)
+    for entry in std.sys.Fs.list("${s.root}/brands")? {
+        let id = entry.name
+        if entry.kind != .Dir || !valid_id(id) || !is_brand(id) { continue }
+        let mark = if s.designs.contains(id) { "" } else { stamp(design_file(s.root, id)) }
+        let known: Option<BrandListing> = if before.get_cloned(id) is .Some(seen) && !mark.is_empty() && seen.stamp == mark {
+            .Some(seen.item)
+        } else { .None }
+        let item = if known is .Some(same) { same } else {
+            let record = if s.designs.contains(id) { "" } else { (try read_design(s.root, id)).ok() ?? "" }
+            try { brand_summary(s.root, id, record)? } catch {
+                BridgeError { .. } => broken_brand(s.root, id)
+                std.json.Bad { .. } => broken_brand(s.root, id)
+            }
+        }
+        if !mark.is_empty() { s.known_brands.insert(id.clone(), KnownBrand { stamp: mark, item: item.clone() }) }
+        item.linked = newest_link(mut s, id, now)
+        item.designs = designs.count { design => (design.brand ?? "") == id }
+        list.push(move item)
+    }
+    list.sort_by { a, b =>
+        if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { a.id.cmp(b.id) }
+    }
+    list
+}
+
+// One template as the list shows it: from the open replica, or else from the file without opening it.
+pub fn template_line(s: Server, id: str) -> TemplateLine needs { std.sys.Fs, Native } fails { Refused, BridgeError, std.json.Bad } {
+    let record = if s.designs.contains(id) { "" } else { read_design(s.root, id)? }
+    let json = js("template", [id.clone(), move record])?
+    let bytes = std.bytes.of_str(json)
+    let at = std.json.Cursor.new(bytes).field("at")?.as_u64()?
+    TemplateLine { id: id.clone(), at, mark: std.enc.hex_str(std.crypto.sha256(bytes)), json }
+}
+
+// Newest first. One that cannot be read is left out, because there is no page to show or to start from.
+pub fn list_templates(mut s: Server) -> Vec<TemplateLine> needs { std.sys.Fs, Native } fails { std.sys.IoError } {
+    let list: Vec<TemplateLine> = []
+    let before = std.mem.take(mut s.known_templates)
+    for entry in std.sys.Fs.list("${s.root}/templates")? {
+        let id = entry.name
+        if entry.kind != .Dir || !valid_id(id) || !is_template(id) { continue }
+        let mark = if s.designs.contains(id) { "" } else { stamp(design_file(s.root, id)) }
+        let known: Option<TemplateLine> = if before.get_cloned(id) is .Some(seen) && !mark.is_empty() && seen.stamp == mark {
+            .Some(seen.item)
+        } else { (try template_line(s, id)).ok() }
+        let .Some(item) = known else { continue }
+        if !mark.is_empty() { s.known_templates.insert(id.clone(), KnownTemplate { stamp: mark, item: item.clone() }) }
+        list.push(move item)
+    }
+    list.sort_by { a, b =>
+        if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { a.id.cmp(b.id) }
+    }
+    list
+}
+
+// Everything the home page shows. A change in any of the three lists is announced to the pages that watch.
+pub fn home_list(mut s: Server) -> str needs { std.sys.Fs, std.sys.Clock, Native } fails { std.sys.IoError } {
+    let designs = list_designs(mut s)?
+    let brands = list_brands(mut s, designs)?
+    let templates = std.text.join(list_templates(mut s)?.map { item => item.mark.clone() }, "")
+    "{\"designs\":${std.json.encode(designs)},\"brands\":${std.json.encode(brands)},\"templates\":${quoted(templates)}}"
+}
+
+// Match the URL or whole ID in pasted prose only after checking the person's exact names.
+pub fn resolve_reference(mut s: Server, text: str, kind: str) -> str
+needs { std.sys.Fs, std.sys.Clock, Native } fails { Refused, std.sys.IoError } {
+    if kind == "removed" {
+        if valid_id(text) && directory("${s.root}/removed/$text") { return text.clone() }
+        let list: Vec<Named> = []
+        for entry in std.sys.Fs.list("${s.root}/removed")? {
+            if entry.kind != .Dir || !valid_id(entry.name) { continue }
+            let id = entry.name
+            let record: Option<str> = try stored_text("${s.root}/removed/$id/${type_of(id)}.json")
+            let bytes = std.bytes.of_str(record ?? "")
+            list.push(Named { id: id.clone(), name: std.json.Cursor.new(bytes).str_or("name", "") ?? "" })
+        }
+        return try { resolve_named(list, text, "design", "desma remove")? } catch {
+            Refused { status, .. } if status == 404 => fail Refused { status, message: "That removed design is missing. Check its ID." }
+            _ => ?
+        }
+    }
+    if kind != "" && kind != "design" && kind != "brand" && kind != "template" {
+        fail Refused { status: 400, message: "Choose design, brand or template." }
+    }
+    // Existing full IDs need no list. This is the normal entry point for commands doing repeated reads or edits.
+    if valid_id(text) && (kind.is_empty() || kind == type_of(text)) && directory(design_dir(s.root, text)) { return text.clone() }
+    let list: Vec<Named> = []
+    let designs = if kind == "template" { [] } else { list_designs(mut s)? }
+    if kind.is_empty() || kind == "design" {
+        for item in designs { list.push(Named { id: item.id.clone(), name: item.name.clone() }) }
+    }
+    if kind.is_empty() || kind == "brand" {
+        for item in list_brands(mut s, designs)? { list.push(Named { id: item.id.clone(), name: item.name.clone() }) }
+    }
+    if kind.is_empty() || kind == "template" {
+        for item in list_templates(mut s)? {
+            let line = std.bytes.of_str(item.json)
+            let name = std.json.Cursor.new(line).str_or("name", "") ?? ""
+            list.push(Named { id: item.id.clone(), name })
+        }
+    }
+    let command = if kind == "brand" { "desma brands" } else if kind == "template" { "desma template list" } else { "desma list" }
+    resolve_named(list, text, if kind.is_empty() { "design" } else { kind.clone() }, command)?
+}

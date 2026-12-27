@@ -1,0 +1,121 @@
+// Reads a picture's width and height from its header, so that desma upload can print them. cli.blood calls picture_size.
+namespace server
+
+@derive(Copy)
+pub struct Size { pub w: f64, pub h: f64 }
+
+// Up to four bytes as one number, with the largest part first or last.
+priv fn number(bytes: [u8], at: u64, count: u64, big: bool) -> u64 {
+    let total: u64 = 0
+    for i in 0..count {
+        let place = if big { i } else { count - 1 - i }
+        total = total * 256 + bytes[at + place].to_u64()
+    }
+    total
+}
+
+priv fn sized(w: u64, h: u64) -> Option<Size> {
+    if w == 0 || h == 0 { return .None }
+    .Some(Size { w: w.to_f64(), h: h.to_f64() })
+}
+
+// JPEG keeps its size in the frame header, which follows any number of other segments.
+priv fn jpeg_size(bytes: [u8]) -> Option<Size> {
+    let at: u64 = 2
+    while at + 9 <= bytes.len {
+        if bytes[at] != 0xff { return .None }
+        let kind = bytes[at + 1]
+        if kind == 0xff { at += 1; continue }
+        if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc {
+            return sized(number(bytes, at + 7, 2, true), number(bytes, at + 5, 2, true))
+        }
+        at += 2 + number(bytes, at + 2, 2, true)
+    }
+    .None
+}
+
+// WebP has three layouts: lossy, lossless, and extended with a canvas size.
+priv fn webp_size(bytes: [u8]) -> Option<Size> {
+    if bytes.len < 30 { return .None }
+    if bytes[12..16] == b"VP8X" { return sized(number(bytes, 24, 3, false) + 1, number(bytes, 27, 3, false) + 1) }
+    if bytes[12..16] == b"VP8L" {
+        let bits = number(bytes, 21, 4, false)
+        return sized((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+    }
+    if bytes[12..16] == b"VP8 " { return sized(number(bytes, 26, 2, false) & 0x3fff, number(bytes, 28, 2, false) & 0x3fff) }
+    .None
+}
+
+// The value of one attribute inside a tag. The name must stand on its own, so stroke-width is not taken for width.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < tag.len() {
+        let b = tag.byte(i)
+        if b == '"' || b == '\'' {
+            // Skip a quoted value whole.
+            i += 1
+            while i < tag.len() && tag.byte(i) != b { i += 1 }
+            i += 1
+            continue
+        }
+        if tag[i..tag.len()].starts_with(name) && i > 0 && " \t\r\n".contains(tag[i - 1..i]) {
+            let at = i + name.len()
+            while at < tag.len() && " \t\r\n".contains(tag[at..at + 1]) { at += 1 }
+            if at < tag.len() && tag.byte(at) == '=' {
+                at += 1
+                while at < tag.len() && " \t\r\n".contains(tag[at..at + 1]) { at += 1 }
+                if at >= tag.len() { return .None }
+                let quote = tag.byte(at)
+                if quote != '"' && quote != '\'' { return .None }
+                let end = at + 1
+                while end < tag.len() && tag.byte(end) != quote { end += 1 }
+                return .Some(tag[at + 1..end].clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// A plain number or one in px. Other units and percentages say nothing about pixels, so the viewBox decides for them.
+priv fn pixels(value: str) -> f64 {
+    let text = value.trim()
+    let end = if text.ends_with("px") { text.len() - 2 } else { text.len() }
+    let size = std.num.parse_f64(text[0..end]) ?? 0.0
+    if size > 0.0 && size < 1000000.0 { size } else { 0.0 }
+}
+
+priv fn svg_size(bytes: [u8]) -> Option<Size> {
+    // The opening tag is ASCII in practice. Bytes that are not are only ever inside a quoted value here.
+    let start = std.bytes.find(bytes, 0, bytes.len, b"<svg")
+    if start >= bytes.len { return .None }
+    let end = start
+    let quote: u8 = 0
+    while end < bytes.len && (quote != 0 || bytes[end] != '>') {
+        let b = bytes[end]
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b }
+        end += 1
+    }
+    let tag = std.text.from_utf8_slice(bytes[start..end]) ?? return .None
+    let w = pixels(attribute(tag, "width") ?? "")
+    let h = pixels(attribute(tag, "height") ?? "")
+    if w > 0.0 && h > 0.0 { return .Some(Size { w, h }) }
+    let sides: Vec<f64> = []
+    for part in (attribute(tag, "viewBox") ?? "").replace(",", " ").replace("\n", " ").replace("\t", " ").split(" ") {
+        if !part.is_empty() { sides.push(std.num.parse_f64(part) ?? 0.0) }
+    }
+    if sides.len() == 4 && sides[2] > 0.0 && sides[3] > 0.0 { return .Some(Size { w: sides[2], h: sides[3] }) }
+    .None
+}
+
+// `kind` is what picture_type found. AVIF keeps its size too deep to read here, so it has none.
+pub fn picture_size(bytes: [u8], kind: str) -> Option<Size> {
+    match kind {
+        "png" => if bytes.len >= 24 { sized(number(bytes, 16, 4, true), number(bytes, 20, 4, true)) } else { .None }
+        "gif" => if bytes.len >= 10 { sized(number(bytes, 6, 2, false), number(bytes, 8, 2, false)) } else { .None }
+        "jpg" => jpeg_size(bytes)
+        "webp" => webp_size(bytes)
+        "svg" => svg_size(bytes)
+        _ => .None
+    }
+}

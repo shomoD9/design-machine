@@ -1,0 +1,45 @@
+#!/bin/sh
+# The desma command of the Claude Code plugin. Claude Code puts this folder on PATH. It runs the desma inside the Mac app when
+# the app is at least as new, so that both work through one server, and otherwise the one that came with the plugin in
+# libexec/. scripts/make-plugin.sh packs this file, and scripts/make-plugin_test.sh runs it.
+set -eu
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+[ "$(uname -s)" = Darwin ] || fail 'desma needs a Mac.'
+[ "$(sysctl -n hw.optional.arm64 2>/dev/null || printf 0)" = 1 ] || fail 'desma needs a Mac with Apple silicon.'
+system=$(sw_vers -productVersion)
+[ "${system%%.*}" -ge 15 ] || fail "desma needs macOS 15 or later, and this is macOS $system."
+
+# Follow links to this file, so that the rest of the plugin is found beside it.
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case $target in
+        /*) self=$target ;;
+        *) self=$(dirname "$self")/$target ;;
+    esac
+done
+root=$(cd "$(dirname "$self")/.." && pwd -P)
+
+# Whether version $1 is the same as version $2 or higher.
+reaches() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+    }'
+}
+
+mine=$(sed -n 's/^ *"version": *"\([0-9.]*\)".*/\1/p' "$root/.claude-plugin/plugin.json")
+# Check both installation folders for Desma's bundle name and ID.
+for app in "${HOME:-}/Applications/Desma.app" '/Applications/Desma.app'; do
+    [ -x "$app/Contents/MacOS/desma" ] || continue
+    [ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" = dev.shomo.desma ] || continue
+    theirs=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist" 2>/dev/null) || continue
+    if reaches "$theirs" "$mine"; then exec "$app/Contents/MacOS/desma" "$@"; fi
+done
+[ -x "$root/libexec/desma" ] || fail "This copy of the plugin has no desma in it. Install the plugin again."
+exec "$root/libexec/desma" "$@"

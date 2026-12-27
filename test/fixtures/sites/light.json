@@ -1,0 +1,243 @@
+{
+  "address": "http://site.test/light.html",
+  "name": "Harbour Bakery",
+  "title": "Harbour Bakery: bread from the quay",
+  "description": "A bakery on the quay that sells bread by subscription.",
+  "lang": "en-GB",
+  "scheme": "light",
+  "colours": [
+    {
+      "value": "#FFFDF8",
+      "share": 0.666,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#F4EDE0",
+      "share": 0.1321,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#FFB47A",
+      "share": 0.0706,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#E0502A",
+      "share": 0.0706,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#E0502A80",
+      "share": 0.0354,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#1D1A16",
+      "share": 0.0152,
+      "uses": [
+        "text",
+        "link",
+        "border"
+      ]
+    },
+    {
+      "value": "#CF4217",
+      "share": 0.0071,
+      "uses": [
+        "button",
+        "link"
+      ]
+    },
+    {
+      "value": "#6B645A",
+      "share": 0.0013,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#E5DED2",
+      "share": 0.0008,
+      "uses": [
+        "border"
+      ]
+    },
+    {
+      "value": "#7A3B00",
+      "share": 0.0006,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#FFFFFF",
+      "share": 0.0004,
+      "uses": [
+        "text"
+      ]
+    }
+  ],
+  "darkColours": [
+    {
+      "value": "#15120E",
+      "share": 0.666,
+      "uses": [
+        "background"
+      ],
+      "light": "#FFFDF8"
+    },
+    {
+      "value": "#221D17",
+      "share": 0.1321,
+      "uses": [
+        "background"
+      ],
+      "light": "#F4EDE0"
+    },
+    {
+      "value": "#FFB47A",
+      "share": 0.0706,
+      "uses": [
+        "background"
+      ],
+      "light": "#FFB47A"
+    },
+    {
+      "value": "#E0502A",
+      "share": 0.0706,
+      "uses": [
+        "background"
+      ],
+      "light": "#E0502A"
+    },
+    {
+      "value": "#E0502A80",
+      "share": 0.0354,
+      "uses": [
+        "background"
+      ],
+      "light": "#E0502A80"
+    },
+    {
+      "value": "#F5EFE4",
+      "share": 0.0152,
+      "uses": [
+        "text",
+        "link",
+        "border"
+      ],
+      "light": "#1D1A16"
+    },
+    {
+      "value": "#F06B42",
+      "share": 0.0071,
+      "uses": [
+        "button",
+        "link"
+      ],
+      "light": "#CF4217"
+    },
+    {
+      "value": "#A79F92",
+      "share": 0.0013,
+      "uses": [
+        "text"
+      ],
+      "light": "#6B645A"
+    },
+    {
+      "value": "#3A342B",
+      "share": 0.0008,
+      "uses": [
+        "border"
+      ],
+      "light": "#E5DED2"
+    },
+    {
+      "value": "#FFD9A0",
+      "share": 0.0006,
+      "uses": [
+        "text"
+      ],
+      "light": "#7A3B00"
+    },
+    {
+      "value": "#FFFFFF",
+      "share": 0.0004,
+      "uses": [
+        "text"
+      ],
+      "light": "#FFFFFF"
+    }
+  ],
+  "fonts": [
+    {
+      "family": "Instrument Sans",
+      "stack": "\"Instrument Sans\", sans-serif",
+      "role": "heading",
+      "size": 72,
+      "weight": 700,
+      "lead": 1.05,
+      "track": -0.02,
+      "upper": false,
+      "italic": false,
+      "google": true,
+      "files": []
+    },
+    {
+      "family": "Instrument Sans",
+      "stack": "\"Instrument Sans\", sans-serif",
+      "role": "body",
+      "size": 18,
+      "weight": 400,
+      "lead": 1.6,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": true,
+      "files": []
+    },
+    {
+      "family": "Instrument Sans",
+      "stack": "\"Instrument Sans\", sans-serif",
+      "role": "button",
+      "size": 18,
+      "weight": 700,
+      "lead": 1.6,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": true,
+      "files": []
+    }
+  ],
+  "logos": [],
+  "pictures": [],
+  "words": {
+    "headline": "Bread from the quay, at your door by seven",
+    "sub": "We bake at night and cycle the loaves over before breakfast. Read how it works.",
+    "cta": [
+      "Start a subscription",
+      "Visit the shop"
+    ],
+    "nav": [
+      "Bread",
+      "Subscriptions",
+      "Visit"
+    ]
+  },
+  "radius": 9999,
+  "notes": [
+    "Style sheets from another origin could not be read: fonts.googleapis.com, other.test. Dark colours and font files in them are missing here."
+  ]
+}

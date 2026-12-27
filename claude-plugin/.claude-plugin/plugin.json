@@ -1,0 +1,22 @@
+{
+  "name": "desma",
+  "displayName": "Desma",
+  "version": "1.0.1",
+  "description": "Posters, posts, slides, covers and whole brands with exact text. You open the same design in the Mac app and change any part of it.",
+  "author": {
+    "name": "Shomo",
+    "url": "https://shomo.dev"
+  },
+  "homepage": "https://statemachines.app/desma",
+  "repository": "https://github.com/shomoD9/desma",
+  "license": "MIT",
+  "keywords": [
+    "design",
+    "graphic-design",
+    "poster",
+    "social-media",
+    "brand",
+    "typography",
+    "canvas"
+  ]
+}

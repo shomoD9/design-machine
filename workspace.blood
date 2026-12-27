@@ -1,0 +1,10 @@
+// Workspace for the native editor and the desma server. Blood reads it to resolve dependencies.
+Workspace {
+    members: ["app", "server"]
+    toolchain: "0.0.19"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

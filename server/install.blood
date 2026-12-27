@@ -1,0 +1,138 @@
+// Puts a brand's kit into a codebase: "desma export BRAND FOLDER --install", and the tool export with `install`. cli.blood and
+// mcp.blood call it. It runs in the process of the command, which is the person's own agent, and no HTTP route leads here. The server
+// only makes the kit. web/kit.js (`install`) decides what to write, from what is in the folder, and this file reads and writes.
+namespace server
+
+// One file of the kit as the server's answer names it.
+pub struct KitPart { pub path: str, pub sum: str, pub text: bool }
+
+// Ask for the kit. The answer is its folder, its files, and what there is to say about them.
+pub fn exported(endpoint: Endpoint, query: str) -> (str, Vec<KitPart>, Vec<str>) needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = find_kind(endpoint, query, "brand")?
+    let reply = checked(endpoint, .Post, "/api/brands/$id/export", "", 180000)?
+    let made = std.json.Cursor.new(reply.body)
+    let notes: Vec<str> = []
+    let missing = made.field("missing")?
+    while missing.next_elem()? is .Some(file) { notes.push("${file.as_str()?} was left out because its upload is missing.") }
+    let kept = made.field("kept")?
+    while kept.next_elem()? is .Some(file) { notes.push("${file.as_str()?} in the brand's own folder was changed by hand, so it is as it was.") }
+    let said = made.field("notes")?
+    while said.next_elem()? is .Some(note) { notes.push(note.as_str()?) }
+    let parts: Vec<KitPart> = []
+    let files = made.field("files")?
+    while files.next_elem()? is .Some(file) {
+        parts.push(KitPart { path: file.field("path")?.as_str()?, sum: file.field("sum")?.as_str()?, text: file.field("text")?.as_bool()? })
+    }
+    (made.field("path")?.as_str()?, parts, notes)
+}
+
+// The folder itself, without links. The home folder and the whole disk are no codebase.
+priv fn codebase(folder: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused, std.sys.IoError } {
+    if folder.trim().is_empty() { fail Refused { status: 400, message: "Give the folder of a codebase." } }
+    let at = folder.clone()
+    // Find where a folder that does not exist yet would be.
+    let rest = ""
+    while !std.sys.Fs.exists(at)? {
+        let up = std.path.parent(at) ?? "."
+        let leaf = std.path.file_name(at) ?? ""
+        // Going up from a folder that is not there could end in the home folder unseen.
+        if leaf == ".." { fail Refused { status: 404, message: "$folder is not there." } }
+        rest = if rest.is_empty() { leaf.clone() } else { "$leaf/$rest" }
+        at = if up.is_empty() { "." } else { up }
+        if leaf.is_empty() { break }
+    }
+    let real = std.sys.Fs.resolve(at)?
+    if !directory(real) { fail Refused { status: 400, message: "$folder is no folder." } }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let here = std.sys.Fs.stat(real)?.file_id()
+    let mine = !home.is_empty() && (try std.sys.Fs.stat(std.sys.Fs.resolve(home) ?? home)) is .Ok(own) && own.file_id() == here
+    if rest.is_empty() && (mine || real == "/") {
+        fail Refused { status: 400, message: "Give the folder of a codebase. A brand is not installed into the home folder or the whole disk." }
+    }
+    if rest.is_empty() { real } else { "$real/$rest" }
+}
+
+// Where a path of the kit really is. Nothing when a link on the way leads out of the folder or through a file.
+priv fn inside(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let at = root.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .None }
+        at = "$at/${parts[i]}"
+        let .Ok(info) = try std.sys.Fs.lstat(at) else { continue }
+        if info.kind == .Symlink {
+            let .Ok(real) = try std.sys.Fs.resolve(at) else { return .None }
+            if !real.starts_with("$root/") { return .None }
+            at = real
+        }
+        if i + 1 < parts.len() && !directory(at) { return .None }
+    }
+    .Some(at)
+}
+
+// Install, or only say what an install would do. The answer is a line for each path, and the notes.
+pub fn install_brand(endpoint: Endpoint, query: str, folder: str, dry: bool) -> (Vec<str>, Vec<str>)
+needs { http.Client, std.sys.Fs, std.sys.Env, Native } fails { Refused, std.sys.IoError, std.json.Bad } {
+    // Refuse the folder before any work is done for it.
+    let root = codebase(folder)?
+    let (package, parts, notes) = exported(endpoint, query)?
+    let items: Vec<str> = []
+    for part in parts {
+        if part.text {
+            let text = stored_text("$package/${part.path}") ?? fail Refused { status: 500, message: "${part.path} of the kit could not be read. Export the brand again." }
+            items.push("{\"path\":${quoted(part.path)},\"text\":${quoted(text)}}")
+        } else { items.push("{\"path\":${quoted(part.path)},\"copy\":${quoted(part.path)},\"sum\":${quoted(part.sum)}}") }
+    }
+    let kit = "[${std.text.join(items, ",")}]"
+    load_kit()?
+    defer Native.js_close()
+    let record = ""
+    if inside(root, "brand/desma.json") is .Some(at) && regular(at) { record = stored_text(at) ?? "" }
+    let listed = std.bytes.of_str(kit_js("paths", [kit.clone(), record])?)
+    let paths = std.json.decode_bytes<Vec<str>>(listed)?
+    let existing: Vec<str> = []
+    let closed: Vec<str> = []
+    for path in paths {
+        let .Some(at) = inside(root, path) else {
+            closed.push(path.clone())
+            existing.push("${quoted(path)}:true")
+            continue
+        }
+        if (try std.sys.Fs.lstat(at)).is_err() { continue }
+        let text: Option<str> = if regular(at) { try stored_text(at) } else { .None }
+        if text is .Some(words) { existing.push("${quoted(path)}:${quoted(words)}") } else {
+            existing.push("${quoted(path)}:true")
+            // The block for agents goes into the text of these. What is no text has no place for it.
+            if path == "AGENTS.md" || path == "CLAUDE.md" { closed.push(path.clone()) }
+        }
+    }
+    let planned = std.bytes.of_str(kit_js("install", ["{${std.text.join(existing, ",")}}", kit])?)
+    let plan = std.json.Cursor.new(planned)
+    let lines: Vec<str> = []
+    let keep: Vec<str> = []
+    let kept = plan.field("keep")?
+    while kept.next_elem()? is .Some(path) { keep.push(path.as_str()?) }
+    let write = plan.field("write")?
+    while write.next_elem()? is .Some(file) {
+        let path = file.field("path")?.as_str()?
+        if closed.contains(path) { if !keep.contains(path) { keep.push(path) }; continue }
+        let at = inside(root, path) ?? continue
+        if !dry {
+            try {
+                std.sys.Fs.make_dir_all(std.path.parent(at) ?? root)?
+                if file.opt_str("text")? is .Some(text) { write_file(at, std.bytes.of_str(text))? }
+                else { write_file(at, std.sys.Fs.read_regular_bounded("$package/${file.field("copy")?.as_str()?}", MAX_BODY)?.view_of())? }
+            } catch {
+                std.sys.IoError { .. } => fail Refused { status: 500, message: "$path could not be written. ${lines.len()} files were written before it. Check who may write in the folder, and install again." }
+                _ => ?
+            }
+        }
+        lines.push(if dry { "would write $path" } else { "wrote $path" })
+    }
+    for path in keep { lines.push(if dry { "would keep $path" } else { "kept $path" }) }
+    for path in closed { notes.push("$path is a link out of the folder or no text, so it is as it was.") }
+    let said = plan.field("notes")?
+    while said.next_elem()? is .Some(note) { notes.push(note.as_str()?) }
+    if lines.is_empty() { lines.push("Nothing to write. The folder has this kit.") }
+    (lines, notes)
+}

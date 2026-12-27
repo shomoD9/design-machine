@@ -1,0 +1,1195 @@
+// Exercises the photo search of photos.blood without a network, and what finder.blood has its process answer. Archives stands in
+// for the six archives and the hosts of their pictures, and Desk for the local desma server. "blood test server" runs it.
+namespace server
+
+// ---- Stand-ins
+
+// What an address that contains `part` answers. `once` is for an answer that another follows, and `takes` is its time in ms.
+priv struct Answer {
+    part: str
+    status: u16 = 200
+    body: Vec<u8> = []
+    header: str = ""
+    value: str = ""
+    once: bool = false
+    takes: u64 = 0
+    fault: Option<http.RequestError> = .None
+}
+
+priv struct Asked { url: str, agent: str, headers: u64, at: u64, given: u64 }
+// `open` is how many requests wait for their answer, `most` the highest that has been, and `cut` how many were broken off.
+priv struct Shelf { answers: Vec<Answer>, asked: Vec<Asked> = [], open: u64 = 0, most: u64 = 0, cut: u64 = 0 }
+
+// An archive that a test does not mention has nothing, so that the test is about the others. All other addresses lead nowhere.
+priv fn unmentioned(url: str) -> Answer {
+    for host in ["//collectionapi.metmuseum.org", "//openaccess-api.clevelandart.org", "//api.wellcomecollection.org", "//images-api.nasa.gov"] {
+        if url.contains(host) { return Answer { part: "", body: b"{}" } }
+    }
+    Answer { part: "", status: 404 }
+}
+
+priv layer Archives(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>): Web needs { std.sys.Clock } {
+    fn fetch(request: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let at = mono_ms()
+        let answer = std.sync.Shared.with_mutex(shelf) { mut s =>
+            s.open += 1
+            s.most = std.num.max(s.most, s.open)
+            s.asked.push(Asked { url: request.url.clone(), agent: request.headers.get("User-Agent") ?? "", headers: request.headers.len(), at, given: request.timeout.total_ms })
+            let found: Option<u64> = .None
+            for i in 0..s.answers.len() { if found.is_none() && request.url.contains(s.answers[i].part) { found = .Some(i) } }
+            if found is .Some(i) {
+                let known = s.answers[i].clone()
+                if known.once { let _ = try s.answers.remove(i) }
+                known
+            } else { unmentioned(request.url) }
+        }
+        // The real client also comes back when its task is cancelled.
+        pause(answer.takes)
+        let late = answer.takes > 0 && std.tasks.scope_cancelled()
+        std.sync.Shared.with_mutex(shelf) { mut s =>
+            s.open -= 1
+            if late { s.cut += 1 }
+        }
+        if late { fail http.ClientError.Request { method: .Get, url: request.url.clone(), kind: http.RequestError.Cancelled } }
+        if answer.fault is .Some(kind) { fail http.ClientError.Request { method: .Get, url: request.url.clone(), kind } }
+        let headers = http.ClientHeaders.new()
+        if !answer.header.is_empty() { headers.set(answer.header, answer.value) ?? () }
+        http.ClientResponse { status: answer.status, headers, body: answer.body, url: request.url.clone() }
+    }
+}
+
+// The upload route names a picture by its bytes, and /api/picture answers with `sheet` when there is one. `room` is how many
+// more pictures fit on the disk.
+priv struct Drawer {
+    cap: http.BodyMintCap
+    bodies: Vec<Vec<u8>> = []
+    stored: Vec<str> = []
+    uploads: u64 = 0
+    room: u64 = 100
+    sheet: Vec<u8> = []
+    page: str = ""
+    design: str = ""
+}
+
+priv fn desk_answer(mut d: Drawer, req: http.ClientRequest) -> (u16, Vec<u8>) {
+    let path = req.url.replace("http://127.0.0.1:4187", "")
+    match path {
+        "/api/pictures" => {
+            let bytes: Vec<u8> = match req.body { http.ClientBody.Bytes { data } => data.clone(), _ => [] }
+            d.uploads += 1
+            if d.room == 0 { return (500, std.bytes.of_str("{\"error\":\"A file operation failed. Check the state folder and retry.\"}")) }
+            d.room -= 1
+            let src = "/pictures/${std.enc.hex_str(std.crypto.sha256(bytes))[0..32]}.${picture_type(bytes)}"
+            if !d.stored.contains(src) { d.stored.push(src.clone()) }
+            (201, std.bytes.of_str("{\"src\":\"$src\"}"))
+        }
+        "/api/picture" => {
+            d.page = match req.body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+            if d.sheet.is_empty() { (404, std.bytes.of_str("{\"error\":\"Check the desma route or run desma help.\"}")) } else { (200, d.sheet.clone()) }
+        }
+        "/api/designs" => (200, std.bytes.of_str("[{\"id\":\"cover-1\",\"name\":\"Cover\",\"pages\":1,\"at\":0,\"path\":\"x\"}]"))
+        "/api/resolve" => (200, std.bytes.of_str("{\"id\":\"cover-1\"}"))
+        "/api/designs/cover-1" => (200, std.bytes.of_str("{\"design\":${d.design}}"))
+        _ => (404, std.bytes.of_str("{\"error\":\"No such route.\"}"))
+    }
+}
+
+priv layer Desk(drawer: std.sync.Shared<std.sync.Mutex<Drawer>>): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, slot, cap) = std.sync.Shared.with_mutex(drawer) { mut d =>
+            let (status, body) = desk_answer(mut d, req)
+            d.bodies.push(body)
+            (status, d.bodies.len() - 1, d.cap)
+        }
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot.to_u32(), 1))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        std.sync.Shared.with_mutex(drawer) { mut d =>
+            let (slot, _) = http.BodyHandle.parts(d.cap, handle) ?? (0, 0)
+            let at = slot.to_u64()
+            let count = std.num.min(max_bytes, d.bodies[at].len())
+            let data = d.bodies[at].slice(0, count)
+            d.bodies[at] = d.bodies[at].slice(count, d.bodies[at].len())
+            http.ClientBodyChunk { data, done: d.bodies[at].is_empty() }
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        std.sync.Shared.with_mutex(drawer) { mut d => let _ = http.BodyHandle.unpack(d.cap, move handle) }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+priv fn desk() -> Drawer { Drawer { cap: http.next_client_issuer() } }
+priv fn local() -> Endpoint { Endpoint { url: "http://127.0.0.1:4187", port: 4187, token: TOKEN, pid: 1, version: VERSION } }
+
+// ---- Fixtures. All addresses end in .test, which leads nowhere.
+
+// The least of a PNG that has a size. `more` makes its bytes differ from another's.
+priv fn png_of(w: u32, h: u32, more: str) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+    bytes.push_u32_be(w)
+    bytes.push_u32_be(h)
+    bytes.push_str(more)
+    bytes.into_vec()
+}
+
+// A host that sends a PNG and says so, whatever its address ends in.
+priv fn png_at(part: str, w: u32, h: u32, more: str) -> Answer {
+    Answer { part: part.clone(), body: png_of(w, h, more), header: "Content-Type", value: "image/png" }
+}
+
+priv fn photo(title: str) -> Candidate {
+    Candidate { archive: COMMONS, address: "https://a.test/${title.replace(" ", "%20")}.jpg", file: "$title.jpg", kind: "jpg", title: title.clone(), author: "An Author",
+        licence: "CC BY 4.0", licence_url: "https://creativecommons.org/licenses/by/4.0/", page: "https://a.test/credit", w: 2000, h: 1000 }
+}
+
+priv struct Listed { title: str, licence: str = "CC BY 4.0", w: u64 = 2000, h: u64 = 1500, author: str = "<a href='x'>J. &amp; A.</a>" }
+
+// An answer of Commons. Its pages are keyed by number and stand in no order.
+priv fn commons_json(list: Vec<Listed>) -> Vec<u8> {
+    let pages: Vec<str> = []
+    for n in 0..list.len() {
+        let i = list.len() - 1 - n
+        let item = list[i]
+        let file = item.title.replace(" ", "_")
+        pages.push("\"${900 - i}\":{\"title\":${quoted("File:${item.title}.jpg")},\"index\":${i + 1},\"imageinfo\":[{\"size\":1000,\"width\":${item.w},\"height\":${item.h},\"thumburl\":\"https://pics.test/$file.jpg?utm_source=x\",\"thumbwidth\":1920,\"thumbheight\":1440,\"thumbmime\":\"image/jpeg\",\"url\":\"https://pics.test/full/$file.jpg\",\"descriptionurl\":\"https://commons.test/$file\",\"mime\":\"image/jpeg\",\"extmetadata\":{\"Artist\":{\"value\":${quoted(item.author)}},\"LicenseShortName\":{\"value\":${quoted(item.licence)}}}}]}")
+    }
+    std.bytes.of_str("{\"query\":{\"pages\":{${std.text.join(pages, ",")}}}}")
+}
+
+priv fn openverse_json(entries: Vec<str>) -> Vec<u8> { std.bytes.of_str("{\"results\":[${std.text.join(entries, ",")}]}") }
+
+priv fn openverse_entry(title: str, licence: str, url: str) -> str {
+    "{\"url\":\"$url\",\"title\":${quoted(title)},\"creator\":\"A &amp; B\",\"license\":\"$licence\",\"license_version\":\"4.0\",\"foreign_landing_url\":\"https://o.test/credit\",\"width\":1500,\"height\":1200,\"filetype\":null}"
+}
+
+priv const NOTHING: str = "{\"batchcomplete\":\"\"}"
+
+priv fn commons_says(move body: Vec<u8>) -> Answer { Answer { part: "commons.wikimedia.org", body } }
+priv fn openverse_says(move body: Vec<u8>) -> Answer { Answer { part: "api.openverse.org", body } }
+priv fn openverse_empty() -> Answer { openverse_says(openverse_json([])) }
+
+// Answers of the four other archives, cut down to what is read.
+priv const MET_FOUND: str = "{\"total\":3,\"objectIDs\":[307625,500026,893967]}"
+priv const OCTOPUS: str = "{\"objectID\":307625,\"isPublicDomain\":true,\"primaryImage\":\"https://images.metmuseum.org/CRDImages/ao/original/64.228.231.JPG\",\"primaryImageSmall\":\"https://images.metmuseum.org/CRDImages/ao/web-large/64.228.231.JPG\",\"objectName\":\"Ornament\",\"title\":\"Silver Octopus Ornament\",\"culture\":\"North Coast (?)\",\"artistDisplayName\":\"\",\"medium\":\"Silver\",\"objectURL\":\"https://www.metmuseum.org/art/collection/search/307625\",\"tags\":[{\"term\":\"Octopus\"}]}"
+priv const WAVES: str = "{\"title\":\"The Breaking Waves, Tide of September 1901\",\"share_license_status\":\"CC0\",\"description\":\"Lepère was an early exponent of the <em>woodcut</em>.\",\"technique\":\"color woodcut\",\"type\":\"Print\",\"creators\":[{\"description\":\"Auguste Louis Lepère (French, 1849–1918)\"}],\"url\":\"https://clevelandart.org/art/1949.526\",\"images\":{\"annotation\":null,\"web\":{\"url\":\"https://openaccess-cdn.clevelandart.org/1949.526/1949.526_web.jpg\",\"width\":\"1109\",\"height\":\"893\",\"filesize\":\"809511\"},\"print\":{\"url\":\"https://openaccess-cdn.clevelandart.org/1949.526/1949.526_print.jpg\",\"width\":\"3400\",\"height\":\"2737\",\"filesize\":\"7728813\"},\"full\":{\"url\":\"https://openaccess-cdn.clevelandart.org/1949.526/1949.526_full.tif\",\"width\":\"5536\",\"height\":\"4457\",\"filesize\":\"74057212\"}}}"
+priv const HEART: str = "{\"id\":\"hm3dyeqt\",\"aspectRatio\":0.63,\"source\":{\"id\":\"mfxyugry\",\"title\":\"The anatomy of the heart. Engraving, 1686.\"},\"locations\":[{\"url\":\"https://iiif.wellcomecollection.org/image/V0007778EC/info.json\",\"credit\":\"Wellcome Collection\",\"license\":{\"id\":\"pdm\",\"label\":\"Public Domain Mark\",\"url\":\"https://creativecommons.org/share-your-work/public-domain/pdm/\"}}]}"
+priv const MOON: str = "{\"data\":[{\"center\":\"JPL\",\"keywords\":[\"Moon\",\"GRAIL\"],\"nasa_id\":\"PIA16623\",\"title\":\"GRAIL Bouguer Gravity Moon Map\",\"secondary_creator\":\"    NASA/JPL-Caltech/MIT/GSFC\",\"description\":\"Gravity of the far side\"}],\"links\":[{\"href\":\"https://images-assets.nasa.gov/image/PIA16623/PIA16623~small.jpg\",\"rel\":\"alternate\",\"render\":\"image\",\"width\":640,\"size\":31000,\"height\":358},{\"href\":\"https://images-assets.nasa.gov/image/PIA16623/PIA16623~orig.jpg\",\"rel\":\"canonical\",\"render\":\"image\",\"height\":1077,\"width\":1914,\"size\":98000}]}"
+
+priv fn met_says(body: str) -> Answer { Answer { part: "metmuseum.org/public/collection/v1.1/search", body: std.bytes.of_str(body) } }
+priv fn met_object(number: u64, move body: Vec<u8>) -> Answer { Answer { part: "/v1/objects/$number", body } }
+priv fn cleveland_says(entries: str) -> Answer { Answer { part: "openaccess-api.clevelandart.org", body: std.bytes.of_str("{\"info\":{\"total\":1},\"data\":[$entries]}") } }
+priv fn wellcome_says(entries: str) -> Answer { Answer { part: "api.wellcomecollection.org", body: std.bytes.of_str("{\"totalResults\":1,\"results\":[$entries]}") } }
+priv fn nasa_says(entries: str) -> Answer { Answer { part: "images-api.nasa.gov", body: std.bytes.of_str("{\"collection\":{\"items\":[$entries]}}") } }
+
+// What the readers of the two take from such an answer, for searches that these pictures fit.
+priv fn from_cleveland(entries: str) -> Vec<Candidate> fails { std.json.Bad } { cleveland_candidates(cleveland_says(entries).body, plain_words("wave woodcut"))? }
+priv fn from_nasa(entries: str) -> Vec<Candidate> fails { std.json.Bad } { nasa_candidates(nasa_says(entries).body, plain_words("moon map"))? }
+
+priv fn asked_of(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, part: str) -> Vec<Asked> {
+    std.sync.Shared.with_mutex(shelf) { mut s => s.asked.filter { item => item.url.contains(part) } }
+}
+
+// ---- Words and texts
+
+test "desma photos reads its options and refuses what it does not know" {
+    let plain = arguments(["photos", "lighthouse", "in  a storm"]) ?? fail std.NotFound {}
+    assert plain.command == "photos" && plain.operands == ["lighthouse", "in  a storm"] && plain.count == 6 && plain.min == 1000 && plain.shape == "" && plain.sheet == ""
+    let full = arguments(["photos", "--count", "12", "a", "--min", "2000", "--shape", "tall", "--sheet", "out.png", "--", "--b"]) ?? fail std.NotFound {}
+    assert full.operands == ["a", "--b"] && full.count == 12 && full.min == 2000 && full.shape == "tall" && full.sheet == "out.png"
+    for line in ["photos", "photos a --count", "photos a --count 0", "photos a --count 13", "photos a --count x", "photos a --min 0", "photos a --shape round",
+        "photos a --width 10", "photos a --count 2 --count 3", "photos --count 2", "credits", "credits a b", "credits a --json"] {
+        let words: Vec<str> = []
+        for word in line.split(" ") { words.push(word.clone()) }
+        assert arguments(words).is_none()
+    }
+    assert arguments(["photos", " "]).is_none() && arguments(["photos", "a", "--shape", ""]).is_none() && arguments(["photos", "a", "--sheet", ""]).is_none()
+    assert arguments(["credits", "cover"]) is .Some(found) && found.operands == ["cover"]
+}
+
+test "desma photos takes the words out of HTML titles and authors" {
+    assert html_text("<b>Big</b> <i>wave</i> &amp; &quot;surf&quot;") == "Big wave & \"surf\""
+    assert html_text("Unknown artist<span style=\"display: none;\">Unknown artist</span>") == "Unknown artist"
+    assert html_text("<span class='x'>Kept</span><script>alert(1)</script>") == "Keptalert(1)"
+    assert html_text("caf&#233; &#xE9; &nbsp; &unknown; &#xD800; &#0; & a < b") == "café é &unknown; &#xD800; &#0; & a < b"
+    assert html_text("two\nlines\tand\u{1b}[31m red") == "two lines and [31m red"
+    assert html_text("&lt;img src=x&gt;") == "<img src=x>" && html_text("") == "" && html_text("<span style='display:none'>all") == ""
+}
+
+test "desma photos drops trailing words and never leaves a quotation open" {
+    assert shorter_searches("harbour cranes at dusk") == ["harbour cranes at dusk", "harbour cranes at", "harbour cranes"]
+    assert shorter_searches(" harbour   cranes at") == ["harbour cranes at", "harbour cranes"]
+    assert shorter_searches("harbour cranes") == ["harbour cranes"] && shorter_searches("harbour") == ["harbour"]
+    assert shorter_searches("sea \"old harbour cranes\"") == ["sea \"old harbour cranes\"", "sea old harbour", "sea old"]
+}
+
+test "desma photos knows the open licences and refuses the others" {
+    let known: Vec<(str, u64, str)> = [
+        ("CC0", 0, "publicdomain/zero/1.0/"), ("cc 0 1.0", 0, "publicdomain/zero/1.0/"), ("Public domain", 0, "publicdomain/mark/1.0/"),
+        ("PDM 1.0", 0, "publicdomain/mark/1.0/"), ("CC BY 4.0", 1, "licenses/by/4.0/"), ("by", 1, "licenses/"),
+        ("CC BY-SA 2.5 au", 2, "licenses/by-sa/2.5/au/"), ("cc by-sa 1.0", 2, "licenses/by-sa/1.0/"),
+    ]
+    for (label, rank, url) in known {
+        assert licence_of(label) is .Some(found) && found.rank == rank && found.url == "https://creativecommons.org/$url"
+    }
+    for label in ["", "CC", "CC BY-NC 4.0", "CC BY-ND 4.0", "CC BY-SA-NC", "All rights reserved", "CC BY 4", "CC BY 4.0 england", "CC BY 4.0 de x", "by x.y", "GFDL"] {
+        assert licence_of(label).is_none()
+    }
+}
+
+// ---- Choosing
+
+test "desma photos leaves out small files, other licences, drawings of data and other shapes" {
+    let search = PhotoSearch { words: "harbour" }
+    for candidate in [photo("Harbour"), Candidate { licence: "Public domain", kind: "png", ..photo("Marsh") }, photo("Flagship"), photo("Seals on the beach"),
+        photo("In his arms"), Candidate { licence: "CC BY-SA 2.5 au", ..photo("Quay") }] {
+        assert usable(candidate, search)
+    }
+    for candidate in [Candidate { kind: "", ..photo("Marina") }, Candidate { h: 999, ..photo("Ship") }, Candidate { w: 999, ..photo("Sky") }, photo("Harbour flag"),
+        Candidate { file: "town_coat-of-arms.png", ..photo("Town") }, Candidate { file: "SITE_PLAN.JPG", ..photo("Construction") },
+        Candidate { licence: "CC BY-NC 4.0", ..photo("River") }, Candidate { address: "", ..photo("Banks") }, Candidate { page: "javascript:x", ..photo("Head") }] {
+        assert !usable(candidate, search)
+    }
+    assert usable(Candidate { h: 999, ..photo("Ship") }, PhotoSearch { words: "ship", min: 999 })
+    // Whoever looks for a flag gets flags.
+    assert usable(photo("Harbour flag"), PhotoSearch { words: "Signal flag" }) && !usable(photo("Flag map"), PhotoSearch { words: "flag" })
+    let shapes: Vec<(u64, u64, str)> = [(1201, 1000, "wide"), (1200, 1000, "square"), (1000, 1200, "square"), (1000, 1201, "tall")]
+    for (w, h, shape) in shapes {
+        for name in ["wide", "square", "tall"] { assert has_shape(w, h, name) == (name == shape) }
+        assert has_shape(w, h, "")
+    }
+}
+
+priv fn titles(list: Vec<Candidate>) -> str { std.text.join(list.map { item => item.title.clone() }, ", ") }
+
+test "desma photos keeps the order of each archive and lets them take turns" {
+    let a = Candidate { w: 1600, h: 2000, licence: "CC BY-SA 4.0", ..photo("a") }
+    let b = Candidate { w: 3000, h: 2000, licence: "Public domain", ..photo("b") }
+    let x = Candidate { w: 2400, h: 1500, ..photo("x") }
+    let y = Candidate { w: 2000, h: 2500, ..photo("y") }
+    let seen = Seen {}
+    // Attribution alone is freer than share-alike, so Openverse begins here. The better licence of b does not move it up.
+    assert titles(ranked([[a.clone(), b.clone(), photo("c")], [x.clone(), y.clone()]], "", mut seen)) == "x, a, y, b, c"
+    let fresh = Seen {}
+    assert titles(ranked([[b.clone(), a.clone()], [x.clone()]], "", mut fresh)) == "b, x, a"
+    // Pictures that were offered before are gone in the next round.
+    assert titles(ranked([[b, photo("d")], [y, x.clone()]], "", mut fresh)) == "d, y"
+    let none = Seen {}
+    assert ranked([[], []], "", mut none).is_empty() && titles(ranked([[], [x]], "", mut none)) == "x" && titles(ranked([[a], []], "", mut none)) == "a"
+}
+
+test "desma photos puts pictures with more words of the search in their titles first" {
+    let first = [photo("Octopus"), photo("Harbour"), photo("Engravings of an octopus")].to_vec()
+    let second = [Candidate { licence: "CC0", ..photo("Harbours") }, photo("Reef octopus"), photo("Old engraving")].to_vec()
+    let third = [photo("Engraving"), Candidate { licence: "Public domain", ..photo("OCTOPUS ENGRAVING") }].to_vec()
+    let seen = Seen {}
+    // Both words, one of them and none. In each group the archives take turns, and the freest licence begins.
+    assert titles(ranked([first.clone(), second.clone(), third.clone()], "octopus engraving", mut seen))
+        == "OCTOPUS ENGRAVING, Engravings of an octopus, Octopus, Reef octopus, Engraving, Old engraving, Harbours, Harbour"
+    // The same picture has a better title in another archive. It is taken there, once.
+    let twin = Candidate { address: first[1].address.clone(), ..photo("Octopus in the harbour") }
+    let other = Seen {}
+    assert titles(ranked([[first[1].clone()], [twin]], "octopus", mut other)) == "Octopus in the harbour"
+    // Words are told apart in any script, and a word that is only an "s" stays one.
+    assert plain_words("Kråkenes FYR, glass & the ship's bell") == ["kråkene", "fyr", "glas", "the", "ship", "s", "bell"] && plain_words("«…»").is_empty()
+    let lone = Seen {}
+    assert titles(ranked([[photo("Bell"), photo("Kråkenes")]], "«…»", mut lone)) == "Bell, Kråkenes"
+}
+
+test "desma photos lets a size that is not known pass, and a shape only when the proportions are known" {
+    let search = PhotoSearch { words: "harbour" }
+    let vague = Candidate { w: 0, h: 0, ..photo("Harbour") }
+    assert usable(vague, search) && usable(vague, PhotoSearch { min: 9000, ..search.clone() })
+    let shapes: Vec<(f64, str)> = [(1.79, "wide"), (1.1, "square"), (0.63, "tall")]
+    for (ratio, shape) in shapes {
+        for name in ["wide", "square", "tall"] {
+            assert !usable(vague, PhotoSearch { shape: name.clone(), ..search.clone() })
+            assert usable(Candidate { ratio, ..vague.clone() }, PhotoSearch { shape: name.clone(), ..search.clone() }) == (name == shape)
+        }
+    }
+    // One side alone is no size, and the two older archives always have to give one.
+    assert !usable(Candidate { h: 0, ..photo("Harbour") }, search)
+    let bare = openverse_candidates(b"{\"results\":[{\"url\":\"https://o.test/a.jpg\",\"title\":\"Harbour\",\"license\":\"cc0\",\"foreign_landing_url\":\"https://o.test\",\"width\":null}]}")?
+    assert bare[0].kind == "jpg" && !usable(bare[0], search)
+    let small = commons_candidates(b"{\"query\":{\"pages\":{\"1\":{\"title\":\"File:Pier.jpg\",\"imageinfo\":[{\"mime\":\"image/jpeg\",\"url\":\"https://pics.test/Pier.jpg\",\"descriptionurl\":\"https://commons.test\",\"extmetadata\":{\"LicenseShortName\":{\"value\":\"CC0\"}}}]}}}}", 1000)?
+    assert small[0].licence == "CC0" && !usable(small[0], search)
+    // Lists that were made before there were proportions can still be read, and the proportions reach the next process.
+    let old = std.json.encode(photo("Harbour")).replace(",\"ratio\":0.0", "").replace(",\"ratio\":0", "")
+    assert !old.contains("ratio") && std.json.decode<Candidate>(old)?.ratio == 0.0
+    let again = std.json.decode<Candidate>(std.json.encode(Candidate { ratio: 0.6675, ..vague }))?
+    assert again.ratio == 0.6675 && again.w == 0 && again.h == 0 && again.title == "Harbour"
+}
+
+test "desma photos offers a picture that two archives have only once" {
+    let first = Candidate { licence: "CC0", ..photo("Morning Light") }
+    let seen = Seen {}
+    let doubles: Vec<Candidate> = [Candidate { licence: "CC0", ..photo("MORNING_LIGHT.jpg") }, Candidate { address: "${first.address}#photo", ..photo("Harbour") }, photo("Ebb Tide")]
+    assert titles(ranked([[first, photo("Evening Light")], doubles], "", mut seen)) == "Morning Light, Ebb Tide, Evening Light"
+    // Openverse gives a file of Commons a title of its own at times. Its name there tells.
+    let on_commons = Candidate { commons_file: "Old_Pier (1890).jpg", ..photo("Old Pier (1890)") }
+    let listed = Candidate { commons_file: "Old Pier (1890).jpg", address: "https://upload.wikimedia.org/x.jpg", ..photo("The pier") }
+    let other = Seen {}
+    assert titles(ranked([[on_commons], [listed]], "", mut other)) == "Old Pier (1890)"
+    // Commons has pictures of the museums, under names of its own with the museum's number. Whichever comes first is taken.
+    let moon = nasa_candidates(nasa_says(MOON).body, [])?[0]
+    let heart = wellcome_candidates(wellcome_says(HEART).body, 1000, [])?[0]
+    let waves = cleveland_candidates(cleveland_says(WAVES).body, [])?[0]
+    let copies: Vec<Candidate> = []
+    for file in ["Moon gravity (PIA16623).jpg", "The heart, 1686 Wellcome V0007778EC.jpg", "Lepère - Waves - 1949.526 - Cleveland Museum of Art.tif", "PIA166231.jpg", "Waves 1949.526.1.jpg"] {
+        copies.push(Candidate { commons_file: file.clone(), ..photo(without_ending(file)) })
+    }
+    let museums: Vec<Candidate> = [moon.clone(), heart.clone(), waves.clone()]
+    let before = Seen {}
+    assert ranked([museums.clone()], "", mut before).len() == 3 && titles(ranked([copies.clone()], "", mut before)) == "PIA166231, Waves 1949.526.1"
+    // The same title may end with a full stop in one of them.
+    let stopped = Seen {}
+    assert ranked([[photo("Waves. Colour woodcut, 1852")], [photo("Waves. Colour woodcut, 1852.")]], "", mut stopped).len() == 1
+    let after = Seen {}
+    assert ranked([copies], "", mut after).len() == 5 && ranked([museums], "", mut after).is_empty()
+}
+
+// ---- What the archives answer
+
+test "desma photos reads the answers of Commons" {
+    let list = commons_candidates(commons_json([Listed { title: "Wide pier" }, Listed { title: "Small pier", w: 1200, h: 1100 }, Listed { title: "Narrow", w: 9000, h: 1450 }]), 1000)?
+    assert titles(list) == "Wide pier, Small pier, Narrow"
+    // A thumbnail when the original is larger than it, and the original when Commons would only name it again.
+    assert list[0].address == "https://pics.test/Wide_pier.jpg" && list[0].w == 1920 && list[0].h == 1440
+    assert list[1].address == "https://pics.test/full/Small_pier.jpg" && list[1].w == 1200 && list[1].h == 1100
+    assert list[0].author == "J. & A." && list[0].licence_url == "https://creativecommons.org/licenses/by/4.0/" && list[0].kind == "jpg"
+    // More pixels than the thumbnail has are only in the original.
+    assert commons_candidates(commons_json([Listed { title: "Pier", w: 6000, h: 4500 }]), 1500)?[0].address == "https://pics.test/full/Pier.jpg"
+    let scan = b"{\"query\":{\"pages\":{\"1\":{\"title\":\"File:Scan.tif\",\"index\":1,\"imageinfo\":[{\"width\":8000,\"height\":6000,\"size\":90000000,\"mime\":\"image/tiff\",\"thumbmime\":\"image/jpeg\",\"thumbwidth\":1920,\"thumbheight\":1440,\"thumburl\":\"https://pics.test/s.jpg\",\"url\":\"https://pics.test/s.tif\"}]},\"2\":{\"title\":\"File:No info\"},\"3\":7}}}"
+    let scans = commons_candidates(scan, 1000)?
+    assert scans.len() == 1 && scans[0].kind == "jpg" && scans[0].title == "Scan" && scans[0].author == ""
+    // The original of that scan is a TIFF, and larger than an upload may be.
+    let large = commons_candidates(scan, 2000)?[0]
+    assert large.kind == "" && large.address == ""
+    assert commons_candidates(std.bytes.of_str(NOTHING), 1000)?.is_empty()
+    let refused: Option<Vec<Candidate>> = try commons_candidates(b"{\"error\":{\"code\":\"badvalue\"}}", 1000)
+    assert refused.is_none()
+    // A list shows the small picture that Commons names, and the file itself when it names none that is safe to load.
+    assert list[0].thumb == list[0].address && list[1].thumb == list[1].address
+    for (named, shown) in [("https://pics.test/500px-Pier.jpg?utm_source=x", "https://pics.test/500px-Pier.jpg"), ("data:image/png,x", "https://pics.test/Pier.jpg")] {
+        let small = std.bytes.of_str("{\"query\":{\"pages\":{\"1\":{\"title\":\"File:Pier.jpg\",\"thumbnail\":{\"source\":\"$named\",\"width\":500},\"imageinfo\":[{\"width\":1500,\"height\":1200,\"mime\":\"image/jpeg\",\"url\":\"https://pics.test/Pier.jpg\"}]}}}}")
+        assert commons_candidates(small, 1000)?[0].thumb == shown
+    }
+}
+
+test "desma photos reads the answers of Openverse" {
+    let list = openverse_candidates(openverse_json([
+        openverse_entry("<i>One</i> &amp; two", "by-sa", "http://o.test/One%20and%C3%A9.JPG?x=1"), openverse_entry("", "cc0", "https://upload.wikimedia.org/a/b/Old_Pier.png"),
+        openverse_entry("Not open", "by-nd", "https://o.test/n.jpg"), openverse_entry("No type", "pdm", "https://o.test/full/default"), openverse_entry("Drawing", "by", "https://o.test/a.svg"),
+    ]))?
+    assert list[0].title == "One & two" && list[0].author == "A & B" && list[0].licence == "CC BY-SA 4.0" && list[0].licence_url == "https://creativecommons.org/licenses/by-sa/4.0/"
+    assert list[0].address == "https://o.test/One%20and%C3%A9.JPG?x=1" && list[0].file == "One andé.JPG" && list[0].kind == "jpg" && list[0].commons_file == ""
+    assert list[1].title == "Old_Pier" && list[1].kind == "png" && list[1].commons_file == "Old_Pier.png" && list[1].licence == "CC0 4.0"
+    let search = PhotoSearch { words: "pier" }
+    assert usable(list[0], search) && !usable(list[2], search) && !usable(list[3], search) && !usable(list[4], search)
+    assert list[0].thumb == list[0].address
+    let small = b"{\"results\":[{\"url\":\"https://o.test/a.jpg\",\"thumbnail\":\"http://o.test/small/a\"}]}"
+    assert openverse_candidates(small)?[0].thumb == "https://o.test/small/a"
+    assert openverse_candidates(b"{}")?.is_empty() && openverse_candidates(b"{\"results\":[{},{\"url\":5}]}")?.len() == 2
+    let broken: Option<Vec<Candidate>> = try openverse_candidates(b"<html>")
+    assert broken.is_none()
+}
+
+test "desma photos reads the answers of the Met" {
+    assert met_objects(std.bytes.of_str(MET_FOUND))? == [307625, 500026, 893967]
+    for empty in ["{\"total\":0,\"objectIDs\":null}", "{\"objectIDs\":[]}", "{}"] { assert met_objects(std.bytes.of_str(empty))?.is_empty() }
+    let octopus = plain_words("octopus engraving")
+    let found = met_candidate(std.bytes.of_str(OCTOPUS), octopus)? ?? fail std.NotFound {}
+    assert found.archive == "The Met" && found.title == "Silver Octopus Ornament" && found.author == "" && found.kind == "jpg" && found.w == 0 && found.h == 0 && found.ratio == 0.0
+    assert found.licence == "CC0" && found.licence_url == "https://creativecommons.org/publicdomain/zero/1.0/" && found.page == "https://www.metmuseum.org/art/collection/search/307625"
+    assert found.address == "https://images.metmuseum.org/CRDImages/ao/original/64.228.231.JPG" && found.thumb == "https://images.metmuseum.org/CRDImages/ao/web-large/64.228.231.JPG"
+    assert usable(found, PhotoSearch { words: "octopus engraving" })
+    // An object without a picture, one that is not free, and one that is about something else.
+    for (old, new) in [("https://images.metmuseum.org/CRDImages/ao/original/64.228.231.JPG", ""), ("\"isPublicDomain\":true", "\"isPublicDomain\":false"), ("Octopus", "Squid")] {
+        assert met_candidate(std.bytes.of_str(OCTOPUS.replace(old, new)), octopus)?.is_none()
+    }
+    // A tag or the artist is enough. Without a title the file names it.
+    assert met_candidate(std.bytes.of_str(OCTOPUS.replace("Silver Octopus Ornament", "Ornament")), octopus)?.is_some()
+    let print = met_candidate(std.bytes.of_str(OCTOPUS.replace("\"artistDisplayName\":\"\"", "\"artistDisplayName\":\"Katsushika Hokusai\"").replace("\"title\":\"Silver Octopus Ornament\",", "")), plain_words("hokusai"))? ?? fail std.NotFound {}
+    assert print.author == "Katsushika Hokusai" && print.title == "64.228.231"
+}
+
+test "desma photos reads the answers of Cleveland" {
+    let search = PhotoSearch { words: "wave woodcut" }
+    let found = from_cleveland(WAVES)?[0]
+    assert found.archive == "Cleveland Museum of Art" && found.title == "The Breaking Waves, Tide of September 1901" && found.author == "Auguste Louis Lepère (French, 1849–1918)"
+    assert found.address.ends_with("_print.jpg") && found.w == 3400 && found.h == 2737 && found.kind == "jpg" && found.thumb.ends_with("_web.jpg")
+    assert found.licence == "CC0" && found.licence_url == "https://creativecommons.org/publicdomain/zero/1.0/" && found.page == "https://clevelandart.org/art/1949.526" && usable(found, search)
+    // Without a print, and with one that is too large to store, there is the smaller file. The search decides whether it will do.
+    let print = "{\"url\":\"https://openaccess-cdn.clevelandart.org/1949.526/1949.526_print.jpg\",\"width\":\"3400\",\"height\":\"2737\",\"filesize\":\"7728813\"}"
+    for less in [WAVES.replace(print, "null"), WAVES.replace("7728813", "50000000")] {
+        let web = from_cleveland(less)?[0]
+        assert web.address.ends_with("_web.jpg") && web.w == 1109 && web.h == 893 && !usable(web, search) && usable(web, PhotoSearch { min: 800, ..search.clone() })
+    }
+    assert !usable(from_cleveland(WAVES.replace("\"CC0\"", "\"Copyrighted\""))?[0], search)
+    // The description counts, without its tags, and so does the artist. The technique, "color woodcut", does not.
+    let plain = WAVES.replace("The Breaking Waves, Tide", "Tide")
+    assert from_cleveland(plain)?.len() == 1 && from_cleveland(plain.replace("<em>woodcut</em>", "print"))?.is_empty() && cleveland_candidates(cleveland_says(WAVES).body, ["lepère"])?.len() == 1 && cleveland_candidates(cleveland_says(plain).body, ["em"])?.is_empty()
+    let nameless = from_cleveland(WAVES.replace("\"The Breaking Waves, Tide of September 1901\"", "null").replace("[{\"description\":\"Auguste Louis Lepère (French, 1849–1918)\"}]", "[]"))?[0]
+    assert nameless.title == "1949.526_print" && nameless.author == ""
+    // One odd entry spoils nothing.
+    assert from_cleveland("{},7,{\"images\":null},$WAVES")?.len() == 1 && from_cleveland("")?.is_empty() && cleveland_candidates(b"{}", [])?.is_empty()
+}
+
+test "desma photos reads the answers of Wellcome" {
+    let asked = plain_words("anatomy heart")
+    let found = wellcome_candidates(wellcome_says("7,{},$HEART").body, 1000, asked)?[0]
+    assert found.archive == "Wellcome Collection" && found.title == "The anatomy of the heart. Engraving, 1686." && found.author == "Wellcome Collection" && found.page == "https://wellcomecollection.org/works/mfxyugry"
+    assert found.w == 0 && found.h == 0 && found.ratio == 0.63 && found.licence == "Public domain" && found.licence_url == "https://creativecommons.org/share-your-work/public-domain/pdm/"
+    let base = "https://iiif.wellcomecollection.org/image/V0007778EC/full"
+    assert found.address == "$base/1920,/0/default.jpg" && found.thumb == "$base/400,/0/default.jpg" && usable(found, PhotoSearch { words: "anatomy heart", shape: "tall" })
+    // The original, when 1920 across would leave too few pixels or nobody knows whether it would.
+    let sizes: Vec<(str, u64, str)> = [("0.63", 1900, "1920,"), ("0.63", 1920, "full"), ("1.9", 1000, "1920,"), ("1.92", 1000, "full"), ("null", 1000, "full"), ("\"x\"", 1000, "full")]
+    for (ratio, min, width) in sizes {
+        assert wellcome_candidates(wellcome_says(HEART.replace("0.63", ratio)).body, min, asked)?[0].address == "$base/$width/0/default.jpg"
+    }
+    let terms = "\"id\":\"pdm\",\"label\":\"Public Domain Mark\",\"url\":\"https://creativecommons.org/share-your-work/public-domain/pdm/\""
+    let licences: Vec<(str, str, str, str)> = [("cc-by", "http://creativecommons.org/licenses/by/4.0/", "CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/"),
+        ("cc0", "https://creativecommons.org/publicdomain/zero/1.0/", "CC0", "https://creativecommons.org/publicdomain/zero/1.0/"), ("cc-by-nc", "https://creativecommons.org/licenses/by-nc/4.0/", "", "https://creativecommons.org/licenses/by-nc/4.0/")]
+    for (id, url, name, shown) in licences {
+        let other = wellcome_candidates(wellcome_says(HEART.replace(terms, "\"id\":\"$id\",\"url\":\"$url\"")).body, 1000, asked)?[0]
+        assert other.licence == name && other.licence_url == shown && usable(other, PhotoSearch { words: "heart" }) == !name.is_empty()
+    }
+    // Its title is all that is known about a picture, so one without a title is only for a search without words.
+    let nameless = HEART.replace("\"The anatomy of the heart. Engraving, 1686.\"", "null")
+    assert wellcome_candidates(wellcome_says(nameless).body, 1000, asked)?.is_empty() && wellcome_candidates(wellcome_says(nameless).body, 1000, [])?[0].title == "V0007778EC"
+    assert wellcome_candidates(wellcome_says(HEART.replace("/info.json", "")).body, 1000, asked)?.is_empty() && wellcome_candidates(wellcome_says(HEART).body, 1000, ["squid"])?.is_empty()
+}
+
+test "desma photos reads the answers of NASA" {
+    let found = from_nasa("7,{},{\"data\":[]},$MOON")?[0]
+    let base = "https://images-assets.nasa.gov/image/PIA16623/PIA16623"
+    assert found.archive == "NASA" && found.title == "GRAIL Bouguer Gravity Moon Map" && found.author == "NASA/JPL-Caltech/MIT/GSFC" && found.page == "https://images.nasa.gov/details/PIA16623"
+    assert found.address == "$base~orig.jpg" && found.w == 1914 && found.h == 1077 && found.kind == "jpg" && found.thumb == "$base~small.jpg"
+    assert found.licence == "Public domain" && found.licence_url == "https://www.nasa.gov/nasa-brand-center/images-and-media/" && usable(found, PhotoSearch { words: "moon map" })
+    // The original has no size at times. The small picture tells its shape.
+    let vague = from_nasa(MOON.replace("\"height\":1077,\"width\":1914,\"size\":98000", "\"height\":null,\"width\":null,\"size\":null"))?[0]
+    assert vague.address == "$base~orig.jpg" && vague.w == 0 && vague.h == 0 && has_shape((vague.ratio * 1000.0).to_u64(), 1000, "wide")
+    // Without an original, and with one that is a TIFF or too large, the widest of the others is taken.
+    let large = "{\"href\":\"http://images-assets.nasa.gov/image/PIA16623/PIA16623~large 1.jpg\",\"rel\":\"alternate\",\"width\":1920,\"size\":9000,\"height\":1080}"
+    let more = MOON.replace("\"links\":[", "\"links\":[$large,")
+    assert from_nasa(more)?[0].address == "$base~orig.jpg"
+    for other in [more.replace("\"canonical\"", "\"alternate\"").replace("1914", "1280"), more.replace("~orig.jpg", "~orig.tif"), more.replace("98000", "50000000")] {
+        let next = from_nasa(other)?[0]
+        assert next.address == "$base~large%201.jpg" && next.w == 1920 && next.h == 1080 && next.thumb == "$base~small.jpg"
+    }
+    // Pictures that belong to somebody else.
+    for (old, new) in [("Gravity of the far side", "Copyright 2009 A. Person"), ("Gravity Moon", "© Moon"), ("NASA/JPL-Caltech/MIT/GSFC", "A. Person, all COPYRIGHTS"), ("the far side", "the &copy; side")] {
+        assert from_nasa(MOON.replace(old, new))?.is_empty()
+    }
+    let centered = MOON.replace("\"    NASA/JPL-Caltech/MIT/GSFC\"", "null")
+    assert from_nasa(centered)?[0].author == "NASA/JPL" && from_nasa(centered.replace("\"center\":\"JPL\",", ""))?[0].author == "NASA"
+    // A keyword is enough. Without a title the picture has its number.
+    let nameless = from_nasa(MOON.replace("\"title\":\"GRAIL Bouguer Gravity Moon Map\",", "").replace("\"PIA16623\"", "\"KSC 1 #2\""))?[0]
+    assert nameless.title == "KSC 1 #2" && nameless.page == "https://images.nasa.gov/details/KSC%201%20%232"
+    assert from_nasa(MOON.replace("Moon Map", "Mars").replace("Moon", "Mars"))?.is_empty() && from_nasa("")?.is_empty() && nasa_candidates(b"{}", [])?.is_empty()
+    // Without a file there is nothing to take.
+    assert from_nasa("{\"data\":[{\"title\":\"Moon\",\"nasa_id\":\"a\"}],\"links\":[]}")?.len() == 1 && !usable(from_nasa("{\"data\":[{\"title\":\"Moon\",\"nasa_id\":\"a\"}],\"links\":[]}")?[0], PhotoSearch { words: "moon" })
+}
+
+test "desma photos encodes the words and asks for open licences and a known width" {
+    let words = "\"Kråkenes\" fyr & storm + #1"
+    let commons = commons_address(words, 1000)
+    assert commons.starts_with("https://commons.wikimedia.org/w/api.php?") && commons.contains("gsrsearch=%22Kr%C3%A5kenes%22%20fyr%20%26%20storm%20%2B%20%231%20filetype%3Abitmap&") && commons.ends_with("iiurlwidth=1920")
+    assert commons_address("a", 1921).ends_with("iiurlwidth=3840")
+    // Only a list asks for the small pictures.
+    let list = commons_address("a", 1000, true)
+    assert !commons.contains("pageimages") && list.contains("&prop=imageinfo%7Cpageimages&") && list.ends_with("&iiurlwidth=1920&piprop=thumbnail&pithumbsize=500&pilimit=50")
+    assert openverse_address(words, "") == "https://api.openverse.org/v1/images/?q=%22Kr%C3%A5kenes%22%20fyr%20%26%20storm%20%2B%20%231&page_size=20&license=cc0,pdm,by,by-sa"
+    assert openverse_address("a", "tall").ends_with("&aspect_ratio=tall")
+    assert met_address(words) == "https://collectionapi.metmuseum.org/public/collection/v1.1/search?hasImages=true&isPublicDomain=true&q=%22Kr%C3%A5kenes%22%20fyr%20%26%20storm%20%2B%20%231&limit=20"
+    assert cleveland_address("moon & map") == "https://openaccess-api.clevelandart.org/api/artworks/?q=moon%20%26%20map&cc0=1&has_image=1&limit=30"
+    assert wellcome_address("moon & map") == "https://api.wellcomecollection.org/catalogue/v2/images?query=moon%20%26%20map&locations.license=pdm,cc0,cc-by&pageSize=30"
+    assert nasa_address("moon & map") == "https://images-api.nasa.gov/search?q=moon%20%26%20map&media_type=image&page_size=30"
+}
+
+test "desma photos reads the size of an AVIF from its boxes" {
+    let bytes = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1....ispe\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x02\x00....ispe\x00\x00\x00\x00\x00\x00\x07\x80\x00\x00\x04\x38"
+    assert picture_type(bytes) == "avif"
+    assert avif_size(bytes) is .Some(size) && size.w == 1920.0 && size.h == 1080.0
+    assert avif_size(bytes[0..40]).is_none()
+}
+
+// ---- The search as a whole
+
+test "desma photos stores what it finds, by the bytes, and keeps the credits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            commons_says(commons_json([Listed { title: "Gone" }, Listed { title: "Slow down" }, Listed { title: "Sent as <b>PNG</b>" }, Listed { title: "Shrunk" }, Listed { title: "Twin" }, Listed { title: "Good" }])),
+            openverse_says(openverse_json([openverse_entry("Same file", "by", "https://o.test/same.jpg"), openverse_entry("Other", "by-sa", "https://o.test/other.webp")])),
+            Answer { part: "/Gone.jpg", status: 404 }, Answer { part: "/Slow_down.jpg", body: b"<html>Slow down</html>" },
+            png_at("/Shrunk.jpg", 1920, 999, ""), Answer { header: "Content-Type", value: "image/jpeg", ..png_at("/Sent_as", 1920, 1440, "c") },
+            png_at("/Good.jpg", 1920, 1440, "b"), png_at("/Twin.jpg", 1920, 1440, "a"), png_at("/same.jpg", 1920, 1440, "a"),
+            Answer { part: "/other.webp", body: b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\xdb\x05\x00\xaf\x04\x00" },
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            let search = PhotoSearch { words: "old pier", count: 4 }
+            let found = find_photos(root, local(), search, mono_ms() + 20000)?
+            assert found.photos.map { item => item.title.clone() } == ["Same file", "Other", "Good"]
+            assert found.photos[1].src.ends_with(".webp") && found.photos[1].w == 1500 && found.photos[1].h == 1200 && found.photos[0].src.ends_with(".png")
+            assert found.problem.is_empty() && found.notes.len() == 2
+            assert found.notes[0] == "Files left out: HTTP 404; the file is not a picture that desma takes; the file is not the type it claims; the file is smaller than it was listed."
+            assert found.notes[1] == "Found 3 of 4. Tried \"old pier\" for pictures of at least 1000 pixels on the shorter side."
+            // Three files, although four uploads were made: two results had the same bytes.
+            assert std.sync.Shared.with_mutex(drawer) { mut d => (d.stored.len(), d.uploads) } == (3, 4)
+            let line = photo_line(found.photos[2])
+            assert line == "{\"src\":\"${found.photos[2].src}\",\"w\":1920,\"h\":1440,\"title\":\"Good\",\"author\":\"J. & A.\",\"licence\":\"CC BY 4.0\",\"page\":\"https://commons.test/Good\"}"
+            let kept = std.sys.Fs.read_text("$root/credits.json")?
+            let credit = std.json.Cursor.new(std.bytes.of_str(kept)).field(found.photos[1].src)?
+            assert credit.field("title")?.as_str()? == "Other" && credit.field("author")?.as_str()? == "A & B" && credit.field("licence")?.as_str()? == "CC BY-SA 4.0"
+            assert credit.field("licenceUrl")?.as_str()? == "https://creativecommons.org/licenses/by-sa/4.0/" && credit.field("page")?.as_str()? == "https://o.test/credit" && credit.field("archive")?.as_str()? == OPENVERSE
+            // The same command again changes nothing.
+            let again = find_photos(root, local(), search, mono_ms() + 20000)?
+            assert again.photos.map { item => item.src.clone() } == found.photos.map { item => item.src.clone() }
+            assert std.sync.Shared.with_mutex(drawer) { mut d => d.stored.len() } == 3 && std.sys.Fs.read_text("$root/credits.json")? == kept
+        }
+        // Every request names the program and carries nothing else. The API of the Met takes no second name beside the client's own.
+        for item in asked_of(shelf, "") {
+            let bare = item.url.starts_with("https://collectionapi.metmuseum.org/")
+            assert item.agent == (if bare { "" } else { "Desma/0.3 (command line)" }) && item.headers == (if bare { 0 } else { 1 }) && item.url.starts_with("https://")
+        }
+        assert asked_of(shelf, "metmuseum.org").len() == 2
+    }
+}
+
+test "desma photos downloads two files at a time, in order, and none that it does not need" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        // The first of each two is the slower one, and the third is gone.
+        let answers: Vec<Answer> = [Answer { part: "/Pier%202.jpg", status: 404 }]
+        for n in 0..8 { answers.push(Answer { takes: if n % 2 == 0 { 120 } else { 40 }, ..png_at("/Pier%20$n.jpg", 1920, 1440, "$n") }) }
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            let order: Vec<Candidate> = []
+            for n in 0..8 { order.push(photo("Pier $n")) }
+            let found = Found {}
+            let reasons = Reasons {}
+            assert take(root, local(), PhotoSearch { words: "pier", count: 4 }, order, mono_ms() + 20000, mut found, mut reasons)
+            assert found.photos.map { item => item.title.clone() } == ["Pier 0", "Pier 1", "Pier 3", "Pier 4"]
+            assert asked_of(shelf, "").len() == 5 && std.sync.Shared.with_mutex(shelf) { mut s => s.most } == 2
+        }
+    }
+}
+
+test "desma photos goes on with fewer words and says which it tried" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        let nothing = std.bytes.of_str(NOTHING)
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            Answer { part: "gsrsearch=harbour%20cranes%20at%20dusk", body: nothing.clone() },
+            Answer { part: "gsrsearch=harbour%20cranes%20at", body: commons_json([Listed { title: "Bad" }]) },
+            Answer { part: "gsrsearch=harbour%20cranes", body: commons_json([Listed { title: "Bad" }, Listed { title: "Crane" }]) },
+            Answer { part: "api.openverse.org", status: 403 }, png_at("Crane.jpg", 1920, 1440, ""),
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            let found = find_photos(root, local(), PhotoSearch { words: "harbour cranes at dusk", count: 1 }, mono_ms() + 20000)?
+            assert found.photos.len() == 1 && found.photos[0].title == "Crane"
+            assert found.notes == ["Openverse gave nothing: HTTP 403.", "Files left out: HTTP 404."]
+            // The file that failed is not asked for again, and neither is the archive.
+            assert asked_of(shelf, "Bad.jpg").len() == 1 && asked_of(shelf, "openverse").len() == 1 && asked_of(shelf, "gsrsearch").len() == 3
+            let none = try { find_photos(root, local(), PhotoSearch { words: "an \"empty sea\"", shape: "tall" }, mono_ms() + 20000)?; "" } catch {
+                Refused { message, .. } => message
+                _ => ?
+            }
+            // The other archives answer, so the search goes on without the two.
+            assert none == "No open picture was found. Tried \"an \"empty sea\"\", \"an empty\" for tall pictures of at least 1000 pixels on the shorter side. Wikimedia Commons gave nothing: HTTP 404. Openverse gave nothing: HTTP 403."
+        }
+        // Both archives answer and have nothing, so every shorter search is made and named.
+        let empty = std.sync.Shared.new_mutex(Shelf { answers: [commons_says(std.bytes.of_str(NOTHING)), openverse_empty()] })
+        defer std.sync.Shared.release_mutex(move empty)
+        let idle = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move idle)
+        provide { Archives(empty), Desk(idle) } {
+            let none = try { find_photos(root, local(), PhotoSearch { words: "harbour cranes at dusk" }, mono_ms() + 20000)?; "" } catch {
+                Refused { message, .. } => message
+                _ => ?
+            }
+            assert none == "No open picture was found. Tried \"harbour cranes at dusk\", \"harbour cranes at\", \"harbour cranes\" for pictures of at least 1000 pixels on the shorter side."
+            assert asked_of(empty, "").len() == 3 * ARCHIVES.len()
+        }
+    }
+}
+
+// Why an address gave nothing.
+priv fn failure(path: str) -> str needs { Web, std.sys.Clock } {
+    try {
+        let _ = web_reply("https://a.test$path", 100, mono_ms() + COMMAND_MS)?
+        "it answered"
+    } catch { WebFailed { why, .. } => why }
+}
+
+test "desma photos waits for a busy archive as long as it is short" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let busy = "{\"error\":{\"code\":\"cirrussearch-too-busy-error\",\"info\":\"Search is currently too busy.\"}}"
+            let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+                Answer { part: "/search", status: 503, once: true }, Answer { part: "/search", body: std.bytes.of_str(busy), once: true }, Answer { part: "/search", body: b"found" },
+                Answer { part: "/always", status: 502 }, Answer { part: "/minutes", status: 429, header: "Retry-After", value: "600" },
+                Answer { part: "/soon", status: 429, header: "Retry-After", value: "3", once: true }, Answer { part: "/soon", body: b"now" },
+                Answer { part: "/dated", status: 429, header: "Retry-After", value: "Fri, 01 Jan 2100 00:00:00 GMT" },
+                Answer { part: "/refused", status: 403 }, Answer { part: "/cut", fault: .Some(http.RequestError.Transport { detail: "short" }) },
+            ] })
+            defer std.sync.Shared.release_mutex(move shelf)
+            provide { Archives(shelf) } {
+                let start = mono_ms()
+                assert web_reply("https://a.test/search", 100, start + 45000)?.body == b"found".to_vec()
+                assert asked_of(shelf, "/search").map { item => item.at - start } == [0, 250, 750]
+                assert failure("/always") == "HTTP 502" && asked_of(shelf, "/always").len() == 3
+                assert failure("/minutes") == "HTTP 429, with a wait of 600 s" && asked_of(shelf, "/minutes").len() == 1
+                assert failure("/dated").starts_with("HTTP 429, with a wait of") && asked_of(shelf, "/dated").len() == 1
+                let before = mono_ms()
+                assert web_reply("https://a.test/soon", 100, before + 45000)?.body == b"now".to_vec() && mono_ms() - before == 3000
+                // A refusal and a broken connection are final.
+                assert failure("/refused") == "HTTP 403" && asked_of(shelf, "/refused").len() == 1
+                assert failure("/cut") == "the connection broke off" && asked_of(shelf, "/cut").len() == 1
+            }
+        }
+    }
+}
+
+test "desma photos follows redirects to HTTPS only and within the time of one request" {
+    provide { std.sys.Clock.Test } {
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            Answer { part: "a.test/moved", status: 302, header: "Location", value: "/next?a=1", takes: 5000 },
+            Answer { part: "a.test/next?a=1", status: 301, header: "Location", value: "https://b.test/there", takes: 5000 }, Answer { part: "b.test/there", body: b"here" },
+            Answer { part: "/plain", status: 302, header: "Location", value: "http://a.test/there" }, Answer { part: "/file", status: 302, header: "Location", value: "file:///etc/hosts" },
+            Answer { part: "/nowhere", status: 302 }, Answer { part: "/round", status: 307, header: "Location", value: "/round" },
+            Answer { part: "/slow", status: 302, header: "Location", value: "/slow", takes: 6000 },
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf) } {
+            assert web_reply("https://a.test/moved", 100, 45000)?.body == b"here".to_vec()
+            assert asked_of(shelf, "").map { item => item.given } == [12000, 7000, 2000]
+            assert failure("/plain") == "the address is not HTTPS" && asked_of(shelf, "http://").is_empty()
+            assert failure("/file") != "it answered" && asked_of(shelf, "file:").is_empty()
+            assert failure("/nowhere") == "a redirect led nowhere"
+            assert failure("/round") == "too many redirects" && asked_of(shelf, "/round").len() == MAX_HOPS + 1
+            assert failure("/slow") == "no answer in time" && asked_of(shelf, "/slow").len() == 2
+        }
+    }
+}
+
+test "desma photos reaches the archives over HTTPS only and never a private address" {
+    // The client that main.blood provides. These addresses are refused before anything is sent, so no network is needed.
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        provide { PublicWeb } {
+            for address in ["https://127.0.0.1:9/a", "https://10.0.0.1/a", "https://192.168.1.1/a", "https://169.254.169.254/latest", "https://[::1]/a"] {
+                let why = try { web_reply(address, 100, mono_ms() + 3000)?; "it answered" } catch { WebFailed { why, .. } => why }
+                assert why == "no connection"
+            }
+            let plain = try { Web.fetch(http.ClientRequest.get("http://93.184.215.14/"))?; "it answered" } catch { error => web_failure(error).why }
+            assert plain == "the address is not HTTPS"
+        }
+    }
+}
+
+test "desma photos answers with what it has when its time is up" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        provide { std.sys.Clock.Test } {
+            let slow: Vec<Listed> = []
+            for n in 0..9 { slow.push(Listed { title: "Pier $n" }) }
+            let shelf = std.sync.Shared.new_mutex(Shelf { answers: [commons_says(commons_json(slow)), openverse_empty(), Answer { takes: 11000, ..png_at("pics.test", 1920, 1440, "") }] })
+            defer std.sync.Shared.release_mutex(move shelf)
+            let drawer = std.sync.Shared.new_mutex(desk())
+            defer std.sync.Shared.release_mutex(move drawer)
+            provide { Archives(shelf), Desk(drawer) } {
+                let until = mono_ms() + COMMAND_MS
+                let found = find_photos(root, local(), PhotoSearch { words: "old pier" }, until)?
+                // Every file has the same bytes here, so one picture is what there is.
+                // The clock of this test runs for one download after the other, so the time is up between the two last ones.
+                assert found.photos.len() == 1 && found.notes[0] == "Files left out: no answer in time." && found.notes[1] == "The time of 45 seconds was up."
+                let asked = asked_of(shelf, "pics.test")
+                assert asked.len() == 5 && asked[0].given == 12000 && asked[4].given == 1000
+                let late: str = try { let _ = draw_sheet(local(), found.photos, until)?; "" } catch { Refused { message, .. } => message }
+                assert late == "The sheet could not be drawn, because the time was up."
+            }
+        }
+    }
+}
+
+test "desma photos says what is wrong without a network, with a full disk and with one archive down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        let search = PhotoSearch { words: "old pier", count: 3 }
+        let gone: Option<http.RequestError> = .Some(http.RequestError.Dns { host: "x", detail: "y" })
+        let away = std.sync.Shared.new_mutex(Shelf { answers: [Answer { part: "https://", fault: gone.clone() }] })
+        defer std.sync.Shared.release_mutex(move away)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(away), Desk(drawer) } {
+            let why = try { find_photos(root, local(), search, mono_ms() + 20000)?; "" } catch {
+                Refused { message, .. } => message
+                _ => ?
+            }
+            assert why == "No network here. Run the same command again with permission to use the network." && asked_of(away, "").len() == ARCHIVES.len()
+        }
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            commons_says(commons_json([Listed { title: "One" }, Listed { title: "Two" }, Listed { title: "Three" }])), Answer { part: "api.openverse.org", fault: gone },
+            png_at("/One", 1920, 1440, "1"), png_at("/Two", 1920, 1440, "2"), png_at("/Three", 1920, 1440, "3"),
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf), Desk(drawer) } {
+            let found = find_photos(root, local(), search, mono_ms() + 20000)?
+            assert found.photos.len() == 3 && found.notes == ["Openverse gave nothing: no connection."]
+            // The disk fills up after two more. What is stored is named, and nothing more is downloaded.
+            let before = asked_of(shelf, "pics.test").len()
+            std.sync.Shared.with_mutex(drawer) { mut d => d.room = 1 }
+            let cut = find_photos(root, local(), search, mono_ms() + 20000)?
+            assert cut.photos.len() == 1 && cut.problem == "A file operation failed. Check the state folder and retry." && asked_of(shelf, "pics.test").len() == before + 2
+            let full = try { find_photos(root, local(), search, mono_ms() + 20000)?; "" } catch {
+                Refused { message, .. } => message
+                _ => ?
+            }
+            assert full == "A file operation failed. Check the state folder and retry."
+        }
+    }
+}
+
+test "desma photos asks all six archives at once and says which of them failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        // Each request takes a while, so that those that overlap can be counted. Object 500026 has no picture and 893967 is gone.
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            Answer { takes: 100, ..commons_says(commons_json([Listed { title: "Moon over a pier" }])) }, Answer { takes: 100, ..openverse_says(openverse_json([openverse_entry("The moon", "by", "https://o.test/moon.jpg")])) },
+            Answer { takes: 100, ..met_says(MET_FOUND) }, met_object(307625, std.bytes.of_str(OCTOPUS.replace("Octopus", "Moon"))), met_object(500026, b"{\"primaryImage\":\"\",\"isPublicDomain\":true}".to_vec()),
+            Answer { takes: 100, ..cleveland_says(WAVES.replace("Waves", "Moon")) }, Answer { takes: 100, ..wellcome_says(HEART.replace("heart", "moon")) }, Answer { takes: 100, ..nasa_says(MOON.replace("Moon Map", "Moon")) },
+            png_at("pics.test/Moon", 1920, 1440, "1"), png_at("o.test/moon", 1500, 1200, "2"), png_at("64.228.231", 3000, 2000, "3"), png_at("_print.jpg", 3400, 2737, "4"), png_at("V0007778EC", 1920, 3052, "5"), png_at("PIA16623", 1914, 1077, "6"),
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            let found = find_photos(root, local(), PhotoSearch { words: "moon" }, mono_ms() + 20000)?
+            // The size is the one of the bytes, for an archive that gave none too.
+            assert found.photos.map { item => "${item.archive} ${item.w}" } == ["Cleveland Museum of Art 3400", "NASA 1914", "The Met 3000", "Wellcome Collection 1920", "Wikimedia Commons 1920", "Openverse 1500"]
+            assert found.notes.is_empty() && std.sync.Shared.with_mutex(shelf) { mut s => s.most } == ARCHIVES.len()
+            assert credit_line(std.json.Cursor.new(std.bytes.of_str(kept_credits(root)?[1].json))) == "\"GRAIL Bouguer Gravity Moon\" by NASA/JPL-Caltech/MIT/GSFC, Public domain (https://www.nasa.gov/nasa-brand-center/images-and-media/), NASA: https://images.nasa.gov/details/PIA16623"
+            // A file that turns out too small says so, although no size was listed.
+            let bigger = find_photos(root, local(), PhotoSearch { words: "moon", min: 2100 }, mono_ms() + 20000)?
+            assert bigger.photos.map { item => item.archive.clone() } == ["Cleveland Museum of Art"] && bigger.notes[0] == "Files left out: the file has fewer than 2100 pixels on the shorter side (2 times)."
+        }
+        // An answer that is no JSON, a page of HTML, an archive that refuses and one that has nothing.
+        let mixed = std.sync.Shared.new_mutex(Shelf { answers: [
+            commons_says(commons_json([Listed { title: "Moon" }])), openverse_empty(), met_says("{\"objectIDs\":[1,"), Answer { part: "openaccess-api", body: b"<!DOCTYPE html><title>Down</title>" },
+            Answer { part: "api.wellcomecollection.org", status: 403 }, nasa_says(""), png_at("pics.test/Moon", 1920, 1440, ""),
+        ] })
+        defer std.sync.Shared.release_mutex(move mixed)
+        provide { Archives(mixed), Desk(drawer) } {
+            let found = find_photos(root, local(), PhotoSearch { words: "moon", count: 1 }, mono_ms() + 20000)?
+            assert found.photos.len() == 1
+            assert found.notes == ["The Met gave nothing: the answer could not be read.", "Cleveland Museum of Art gave nothing: the answer could not be read.", "Wellcome Collection gave nothing: HTTP 403."]
+        }
+        let broken = std.sync.Shared.new_mutex(Shelf { answers: [Answer { part: "https://", status: 403 }] })
+        defer std.sync.Shared.release_mutex(move broken)
+        provide { Archives(broken), Desk(drawer) } {
+            let why = try { find_photos(root, local(), PhotoSearch { words: "old harbour pier" }, mono_ms() + 20000)?; "" } catch {
+                Refused { status, message } => "$status $message"
+                _ => ?
+            }
+            // With nobody left there is no search with fewer words.
+            let sad = std.text.join(ARCHIVES.to_vec().map { archive => "${archive.name} gave nothing: HTTP 403." }, " ")
+            assert why == "404 No open picture was found. Tried \"old harbour pier\" for pictures of at least 1000 pixels on the shorter side. $sad" && asked_of(broken, "").len() == ARCHIVES.len()
+        }
+    }
+}
+
+test "desma photos looks up the objects of the Met a few at a time, and one that fails costs only itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let numbers: Vec<str> = []
+        for n in 100..130 { numbers.push("$n") }
+        let answers: Vec<Answer> = [met_says("{\"objectIDs\":[${std.text.join(numbers, ",")}]}"), Answer { part: "/v1/objects/101", status: 404 }, Answer { part: "/v1/objects/102", status: 403 }, met_object(103, b"<html>".to_vec())]
+        for n in 100..130 { answers.push(Answer { takes: 60, ..met_object(n, std.bytes.of_str(OCTOPUS.replace("Silver", "Silver $n"))) }) }
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf) } {
+            let parts: Vec<u64> = []
+            let found = met_pictures("octopus", ["octopu"], mono_ms() + 20000) { list => parts.push(list.len()) }?
+            // Three of the first eight fail. What there is comes after each eight.
+            assert parts == [5, 13, 17]
+            assert found.len() == 17 && found[0].title == "Silver 100 Octopus Ornament" && found[1].title == "Silver 104 Octopus Ornament" && found[16].title == "Silver 119 Octopus Ornament"
+            assert asked_of(shelf, "/v1/objects/").len() == 20 && std.sync.Shared.with_mutex(shelf) { mut s => s.most } == 8
+        }
+        // Objects that are gone are no failure of the archive. When every one is refused, it is.
+        let refusals: Vec<(u16, str)> = [(404, ""), (403, "HTTP 403")]
+        for (status, says) in refusals {
+            let bare = std.sync.Shared.new_mutex(Shelf { answers: [met_says(MET_FOUND), Answer { part: "/v1/objects/", status }] })
+            defer std.sync.Shared.release_mutex(move bare)
+            provide { Archives(bare) } {
+                let lane = ask(.Met, "octopus", PhotoSearch { words: "octopus" }, mono_ms() + 20000, false) { _ => () }
+                assert lane.list.is_empty() && lane.why == says && !lane.offline
+            }
+        }
+    }
+}
+
+test "desma photos does not wait long for a slow archive when there are enough pictures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        // Commons has eight. NASA comes a little later, Cleveland not in time, and Wellcome asks for a pause of five seconds. The Met
+        // has looked up eight of ten objects by then.
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            met_says("{\"objectIDs\":[10,11,12,13,14,15,16,17,98,99]}"), Answer { part: "/v1/objects/9", takes: 9000 }, Answer { part: "/v1/objects/1", body: std.bytes.of_str(OCTOPUS.replace("Octopus", "Pier")) },
+            commons_says(commons_json(many(0, 8))), openverse_empty(), Answer { takes: 500, ..nasa_says(MOON.replace("Moon Map", "Pier")) }, Answer { takes: 9000, ..cleveland_says(WAVES) },
+            Answer { part: "api.wellcomecollection.org", status: 429, header: "Retry-After", value: "5" },
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf) } {
+            let start = mono_ms()
+            let (list, notes) = list_photos(root, PhotoSearch { words: "old pier", count: MAX_LISTED }, start + COMMAND_MS)?
+            let took = mono_ms() - start
+            assert took >= PATIENCE_MS && took < PATIENCE_MS + 1500
+            // The eight have the same picture here, which counts once.
+            assert list.len() == 10 && (list.any { item => item.archive == NASA }) && (list.any { item => item.archive == MET })
+            // None of those that are left behind has failed.
+            assert notes == ["Found 10 of 30. Tried \"old pier\" for pictures of at least 1000 pixels on the shorter side."]
+            assert std.sync.Shared.with_mutex(shelf) { mut s => (s.cut, s.open) } == (3, 0)
+        }
+        // Too few pictures are worth the wait. One that was left behind is asked again when files turn out to be missing.
+        let again = std.sync.Shared.new_mutex(Shelf { answers: [
+            commons_says(commons_json([Listed { title: "Gone" }])), openverse_empty(), Answer { takes: 9000, once: true, ..cleveland_says(WAVES) }, cleveland_says(WAVES), png_at("_print.jpg", 3400, 2737, ""),
+        ] })
+        defer std.sync.Shared.release_mutex(move again)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(again), Desk(drawer) } {
+            let found = find_photos(root, local(), PhotoSearch { words: "breaking waves storm", count: 1 }, mono_ms() + COMMAND_MS)?
+            assert found.photos.len() == 1 && found.photos[0].archive == CLEVELAND && found.notes == ["Files left out: HTTP 404."] && asked_of(again, "openaccess-api").len() == 2
+        }
+    }
+}
+
+// ---- Credits
+
+priv fn stored_photo(n: u64) -> Photo {
+    Photo { src: "/pictures/${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$n")))[0..32]}.jpg", w: 2000, h: 1000, title: "Photo \"$n\"", author: if n % 2 == 0 { "Ann <b>" } else { "" },
+        licence: "CC BY 4.0", licence_url: "https://creativecommons.org/licenses/by/4.0/", page: "https://a.test/$n", archive: COMMONS }
+}
+
+test "desma keeps the credits of commands that run at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-credits")?
+        defer temp.close()?
+        let root = temp.path()
+        let (_, _, _) = all {
+            { for n in 0..12 { keep_credit(root, stored_photo(n))? } },
+            { for n in 8..20 { keep_credit(root, stored_photo(n))? } },
+            { for n in 16..30 { keep_credit(root, stored_photo(n))? } }
+        }
+        let credits = kept_credits(root)?
+        assert credits.len() == 30
+        for n in 0..30 {
+            let src = stored_photo(n).src
+            assert credits.any { credit => credit.src == src }
+        }
+        assert (std.sys.Fs.lstat("$root/credits.json")?.mode.to_u32() & 0o777) == 0o600
+    }
+}
+
+test "desma photos leaves a damaged list of credits alone and asks no archive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-credits")?
+        defer temp.close()?
+        let root = temp.path()
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            for damaged in ["", "{", "[]", "{\"a\":{}} x", "{\"a\":{}}{\"b\":{}}"] {
+                durable("$root/credits.json", std.bytes.of_str(damaged))?
+                let why = try { find_photos(root, local(), PhotoSearch { words: "pier" }, mono_ms() + 20000)?; "" } catch {
+                    Refused { message, .. } => message
+                    _ => ?
+                }
+                assert why.starts_with("credits.json in the state folder is damaged.") && std.sys.Fs.read_text("$root/credits.json")? == damaged
+            }
+            assert asked_of(shelf, "").is_empty()
+        }
+    }
+}
+
+test "desma credits names the pictures of a design in its order, and says so when there are none" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desma-credits")?
+        defer temp.close()?
+        let root = temp.path()
+        let (one, two, own) = (stored_photo(1).src, stored_photo(2).src, stored_photo(3).src)
+        let design = "{\"pages\":[{\"els\":[{\"p\":{\"src\":\"$two\"}},{\"p\":{\"src\":\"$own\"}},{\"code\":\"draw('$one')\"},{\"p\":{\"src\":\"$two\"}}]}],\"x\":\"/pictures/\",\"y\":\"/pictures/../a.jpg\"}"
+        assert pictures_in(design) == [two.clone(), own.clone(), one.clone()]
+        let drawer = std.sync.Shared.new_mutex(Drawer { design, ..desk() })
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Desk(drawer) } {
+            assert credits_text(root, local(), "Cover")? == "No picture in this design has a credit."
+            for n in 1..3 { keep_credit(root, stored_photo(n))? }
+            let deed = "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), Wikimedia Commons:"
+            assert credits_text(root, local(), "Cover")? == "\"Photo \"2\"\" by Ann <b>, $deed https://a.test/2\n\"Photo \"1\"\", $deed https://a.test/1"
+            std.sys.Fs.remove("$root/credits.json")?
+            assert credits_text(root, local(), "cover-1")? == "No picture in this design has a credit."
+        }
+    }
+}
+
+// ---- The sheet and the tools
+
+test "desma photos has the server draw a sheet that the document accepts" {
+    let photos: Vec<Photo> = []
+    for n in 0..12 {
+        photos.push(stored_photo(n))
+        let page = sheet_page(photos)
+        let bytes = std.bytes.of_str(page)
+        let value = std.json.Cursor.new(bytes)
+        let (els, h, count) = (value.field("els")?, value.field("h")?.as_u64()?, n + 1)
+        let seen: u64 = 0
+        while els.next_elem()? is .Some(el) {
+            assert el.field("x")?.as_u64()? + el.field("w")?.as_u64()? <= 1000 && el.field("y")?.as_u64()? + el.field("h")?.as_u64()? <= h
+            if seen % 2 == 1 { assert el.field("p")?.field("text")?.as_str()? == "${seen / 2 + 1} · 2000 × 1000" }
+            seen += 1
+        }
+        assert seen == count * 2
+    }
+    provide { std.sys.Host } {
+        let drawer = std.sync.Shared.new_mutex(Drawer { sheet: png_of(1000, 400, ""), ..desk() })
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Desk(drawer) } {
+            assert draw_sheet(local(), photos, mono_ms() + 5000)? == png_of(1000, 400, "")
+            let sent = std.sync.Shared.with_mutex(drawer) { mut d => d.page.clone() }
+            assert sent == "{\"page\":${sheet_page(photos)},\"kinds\":{},\"width\":1000}"
+            for (answer, says) in [("", "this version of desma cannot draw a page without a design."), ("<html>", "The sheet could not be drawn.")] {
+                std.sync.Shared.with_mutex(drawer) { mut d => d.sheet = std.bytes.of_str(answer) }
+                let why: str = try { let _ = draw_sheet(local(), photos, mono_ms() + 5000)?; "" } catch { Refused { message, .. } => message }
+                assert why.contains(says)
+            }
+        }
+    }
+}
+
+test "desma mcp gives the photos as lines and a picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-photos")?
+        defer temp.close()?
+        let root = temp.path()
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [commons_says(commons_json([Listed { title: "One" }, Listed { title: "Two" }])), openverse_empty(), png_at("/One", 1920, 1440, "1"), png_at("/Two", 1920, 1440, "2")] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(Drawer { sheet: png_of(1000, 400, ""), ..desk() })
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            for (input, says) in [("{}", "words"), ("{\"words\":\" \"}", "Give words"), ("{\"words\":\"a\",\"count\":13}", "from 1 to 12"), ("{\"words\":\"a\",\"count\":\"2\"}", "from 1 to 12"),
+                ("{\"words\":\"a\",\"shape\":\"round\"}", "wide, tall or square"), ("{\"words\":\"a\",\"min\":\"x\"}", "min")] {
+                let bytes = std.bytes.of_str(input)
+                let why = try { photo_tool(root, local(), std.json.Cursor.new(bytes), mono_ms() + 20000)? } catch {
+                    Refused { message, .. } => message
+                    _ => ?
+                }
+                assert why.contains(says)
+            }
+            assert asked_of(shelf, "").is_empty()
+            let bytes = std.bytes.of_str("[${photo_tool(root, local(), std.json.Cursor.new(b"{\"words\":\"old pier\",\"count\":2}"), mono_ms() + 20000)?}]")
+            let content = std.json.Cursor.new(bytes)
+            let kinds: Vec<str> = []
+            while content.next_elem()? is .Some(item) {
+                let kind = item.field("type")?.as_str()?
+                if kind == "text" {
+                    let lines = item.field("text")?.as_str()?.split("\n")
+                    assert lines.len() == 2 && lines[1].contains("\"title\":\"Two\"")
+                } else { assert item.field("mimeType")?.as_str()? == "image/png" }
+                kinds.push(kind)
+            }
+            assert kinds == ["text", "image"]
+            // Without the route the lines are there all the same, with a word about the sheet.
+            std.sync.Shared.with_mutex(drawer) { mut d => d.sheet = [] }
+            let bare = photo_tool(root, local(), std.json.Cursor.new(b"{\"words\":\"old pier\",\"count\":2}"), mono_ms() + 20000)?
+            assert !bare.contains("\"image\"") && bare.contains("The sheet could not be drawn")
+        }
+    }
+}
+
+// ---- For the page
+
+priv fn many(from: u64, to: u64) -> Vec<Listed> {
+    let list: Vec<Listed> = []
+    for n in from..to { list.push(Listed { title: "Pier $n" }) }
+    list
+}
+
+test "desma lists pictures without a download and stops asking when there are enough" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-list")?
+        defer temp.close()?
+        let root = temp.path()
+        // Six for the whole search are too few to choose from, and three more for the shorter one are enough.
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            Answer { part: "gsrsearch=old%20harbour%20pier%20lamp", body: commons_json(many(0, 6)) }, Answer { part: "gsrsearch=old%20harbour%20pier", body: commons_json(many(3, 9)) },
+            openverse_empty(),
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf) } {
+            let search = PhotoSearch { words: "old harbour pier lamp", count: MAX_LISTED }
+            let (list, notes) = list_photos(root, search, mono_ms() + 20000)?
+            assert titles(list) == "Pier 0, Pier 1, Pier 2, Pier 3, Pier 4, Pier 5, Pier 6, Pier 7, Pier 8"
+            assert notes == ["Found 9 of 30. Tried \"old harbour pier lamp\", \"old harbour pier\" for pictures of at least 1000 pixels on the shorter side."]
+            assert asked_of(shelf, "").len() == 2 * ARCHIVES.len() && asked_of(shelf, "pics.test").is_empty() && !std.sys.Fs.exists("$root/credits.json")?
+            // A request for fewer than eight is satisfied with those.
+            let (few, silence) = list_photos(root, PhotoSearch { count: 5, ..search.clone() }, mono_ms() + 20000)?
+            assert few.len() == 5 && silence.is_empty() && asked_of(shelf, "").len() == 3 * ARCHIVES.len()
+            let none = try { let _ = list_photos(root, PhotoSearch { min: 5000, ..search.clone() }, mono_ms() + 20000)?; "" } catch {
+                Refused { status, message } => "$status $message"
+                _ => ?
+            }
+            assert none.starts_with("404 No open picture was found. Tried") && none.contains("\"old harbour\"")
+            durable("$root/credits.json", b"{")?
+            let damaged = try { let _ = list_photos(root, search, mono_ms() + 20000)?; "" } catch {
+                Refused { status, message } => "$status $message"
+                _ => ?
+            }
+            assert damaged.starts_with("500 credits.json in the state folder is damaged.")
+        }
+        let away = std.sync.Shared.new_mutex(Shelf { answers: [Answer { part: "https://", fault: .Some(http.RequestError.Dns { host: "x", detail: "y" }) }] })
+        defer std.sync.Shared.release_mutex(move away)
+        provide { Archives(away) } {
+            std.sys.Fs.remove("$root/credits.json")?
+            let why = try { let _ = list_photos(root, PhotoSearch { words: "pier" }, mono_ms() + 20000)?; "" } catch {
+                Refused { status, message } => "$status $message"
+                _ => ?
+            }
+            assert why == "503 No network here. Run the same command again with permission to use the network."
+        }
+    }
+}
+
+// What the process says to the server, for an errand and its words.
+priv fn said_of(root: str, words: str, errand: Errand) -> str needs { Web, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
+    let input = std.bytes.of_str(std.json.encode(Errand { root: root.clone(), ..errand.clone() }))
+    find_line(input, [words.clone()], mono_ms() + 20000)
+}
+priv fn errand(job: str) -> Errand { Errand { job: job.clone(), root: "", server: local(), count: 2 } }
+
+test "desma keeps one picture of a list with the checks of a search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-keep")?
+        defer temp.close()?
+        let root = temp.path()
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [png_at("/Good.jpg", 1920, 1440, "a"), png_at("/Shrunk.jpg", 1920, 999, ""), Answer { part: "/Page.jpg", body: b"<html>" }] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            let kept = said_of(root, "", Errand { pick: .Some(photo("Good")), ..errand("keep") })
+            let src = std.sync.Shared.with_mutex(drawer) { mut d => d.stored[0].clone() }
+            assert kept == "{\"status\":200,\"answer\":{\"src\":\"$src\",\"w\":1920,\"h\":1440,\"title\":\"Good\",\"author\":\"An Author\",\"licence\":\"CC BY 4.0\",\"licenceUrl\":\"https://creativecommons.org/licenses/by/4.0/\",\"page\":\"https://a.test/credit\",\"archive\":\"Wikimedia Commons\"}}"
+            assert kept_credits(root)?.len() == 1
+            for (title, why) in [("Gone", "HTTP 404"), ("Shrunk", "the file is smaller than it was listed"), ("Page", "the file is not a picture that desma takes")] {
+                assert said_of(root, "", Errand { pick: .Some(photo(title)), ..errand("keep") }) == "{\"status\":502,\"error\":\"The picture could not be downloaded: $why.\"}"
+            }
+            // The list had a shape, and the file has to have it too.
+            assert said_of(root, "", Errand { pick: .Some(photo("Good")), shape: "tall", ..errand("keep") }).contains("another shape than it was listed with")
+            std.sync.Shared.with_mutex(drawer) { mut d => d.room = 0 }
+            assert said_of(root, "", Errand { pick: .Some(photo("Good")), ..errand("keep") }) == "{\"status\":500,\"error\":\"A file operation failed. Check the state folder and retry.\"}"
+            assert kept_credits(root)?.len() == 1
+        }
+    }
+}
+
+test "desma find answers the server with one line of JSON, whatever happens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desma-find")?
+        defer temp.close()?
+        let root = temp.path()
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [commons_says(commons_json([Listed { title: "One" }, Listed { title: "Two" }])), openverse_empty(), png_at("/One", 1920, 1440, "1"), png_at("/Two", 1920, 1440, "2")] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        let drawer = std.sync.Shared.new_mutex(Drawer { sheet: png_of(1000, 400, ""), ..desk() })
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(shelf), Desk(drawer) } {
+            // Two searches for the same words at once, before anything was ever stored. The pictures are stored once, and both keep
+            // the credits.
+            let (one, two) = all { said_of(root, "--old pier", Errand { sheet: true, ..errand("search") }), said_of(root, "--old pier", Errand { sheet: true, ..errand("search") }) }
+            assert one == two && !one.contains("\n") && kept_credits(root)?.len() == 2
+            assert std.sync.Shared.with_mutex(drawer) { mut d => d.stored.len() } == 2 && asked_of(shelf, "gsrsearch=--old%20pier").len() == 2
+            let answer = std.json.Cursor.new(std.bytes.of_str(one)).field("answer")?
+            assert answer.field("photos")?.index(1)?.field("title")?.as_str()? == "Two" && answer.field("photos")?.index(0)?.field("archive")?.as_str()? == COMMONS
+            assert raw(answer.field("notes")?)? == "[]" && answer.field("problem")?.as_str()? == ""
+            assert answer.field("sheet")?.as_str()? == std.enc.base64_str(png_of(1000, 400, ""), .Standard)
+            // The reason for a sheet that is missing is one of the notes. A sheet nobody asked for has none.
+            assert !said_of(root, "old pier", errand("search")).contains("sheet")
+            std.sync.Shared.with_mutex(drawer) { mut d => d.sheet = [] }
+            let bare = said_of(root, "old pier", Errand { sheet: true, ..errand("search") })
+            assert bare.contains("\"notes\":[\"The sheet could not be drawn, because") && !bare.contains("\"sheet\"")
+            // A list names each file for the server, which keeps that to itself.
+            let list = std.json.Cursor.new(std.bytes.of_str(said_of(root, "old pier", errand("list")))).field("answer")?
+            assert std.json.decode_bytes<Vec<Candidate>>(std.bytes.of_str(raw(list.field("photos")?)?))?.map { item => item.address.clone() } == ["https://pics.test/One.jpg", "https://pics.test/Two.jpg"]
+            // Refusals carry their status and the sentence that desma photos prints.
+            assert said_of(root, "old pier", Errand { min: 9000, ..errand("search") }).starts_with("{\"status\":404,\"error\":\"No open picture was found. Tried")
+            durable("$root/credits.json", b"{")?
+            assert said_of(root, "old pier", errand("search")).starts_with("{\"status\":500,\"error\":\"credits.json in the state folder is damaged.")
+            for broken in ["", "{", "[]", "{\"job\":\"search\"}"] { assert find_line(std.bytes.of_str(broken), [], mono_ms() + 1000).starts_with("{\"status\":500,\"error\":") }
+        }
+    }
+}
+
+test "direct upload checks the downloaded picture, its HTTPS redirects and credit" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("desma-remote-upload")?
+        defer root.close()?
+        let fake = std.sync.Shared.new_mutex(Shelf { answers: [
+            png_at("/image", 32, 24, ""),
+            Answer { header: "Content-Type", value: "application/octet-stream", ..png_at("/plain", 32, 24, "") },
+            Answer { part: "/html", body: b"<html>page</html>", header: "Content-Type", value: "text/html" },
+            Answer { part: "/redirect", status: 302, header: "Location", value: "http://uploads.test/image" },
+        ] })
+        defer std.sync.Shared.release_mutex(move fake)
+        let drawer = std.sync.Shared.new_mutex(desk())
+        defer std.sync.Shared.release_mutex(move drawer)
+        provide { Archives(fake), Desk(drawer) } {
+            let uploaded = upload_one(root.path(), local(), "", "https://uploads.test/image", "", "An Author", "", "https://uploads.test/source")?
+            let bytes = std.bytes.of_str(uploaded)
+            let cursor = std.json.Cursor.new(bytes)
+            assert cursor.field("w")?.as_u64()? == 32 && cursor.field("h")?.as_u64()? == 24
+            let credit = stored_text("${root.path()}/credits.json")?
+            assert credit.contains("An Author") && credit.contains("Not stated") && credit.contains("https://uploads.test/source")
+            for address in ["https://uploads.test/html", "https://uploads.test/redirect", "http://uploads.test/image"] {
+                let refused: Option<str> = try upload_one(root.path(), local(), "", address, "", "", "", "")
+                assert refused.is_none()
+            }
+            assert asked_of(fake, "/image").len() == 1
+            // The same bytes from another address. Its host names no type, and the credit it already has is kept and added to.
+            keep_credit(root.path(), Photo { src: cursor.field("src")?.as_str()?, w: 32, h: 24, title: "Squid", author: "Not stated", licence: "CC BY 4.0",
+                licence_url: "https://cc.test/by", page: "https://archive.test/7", archive: "Wellcome Collection" })?
+            for author in ["", "Known Later"] {
+                assert upload_one(root.path(), local(), "", "https://uploads.test/plain", "", author, "", "")?.contains(cursor.field("src")?.as_str()?)
+                let kept = stored_text("${root.path()}/credits.json")?
+                for part in ["\"Squid\"", "\"CC BY 4.0\"", "https://cc.test/by", "https://archive.test/7", "\"Wellcome Collection\"", if author.is_empty() { "Not stated" } else { author.clone() }] {
+                    assert kept.contains(part)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,19 @@
+// Blood reads this manifest to build the Mac editor and link its host and policy functions.
+Package {
+    name: "app"
+    version: "1.0.1"
+    entry: "app.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    // AppKit supplies window services and WebKit hosts the editor.
+    ffi: Ffi {
+        symbols: ["desma_*"]
+        macos: Link {
+            c_sources: ["host.m", "policy.c"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "WebKit"]
+        }
+    }
+}

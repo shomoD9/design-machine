@@ -1,0 +1,310 @@
+// Drives the loopback server and loads the shared design host. main.blood calls it for desma serve and guide.
+namespace server
+
+pub const CONFIG: http.Config = http.Config { max_body: MAX_BODY, read_progress_ms: 20000 }
+
+@derive(std.Json)
+pub struct Endpoint {
+    pub url: str
+    pub port: u16
+    pub token: str
+    pub pid: i32
+    pub version: str
+    pub build: str = ""
+    // The marker has an empty session. A caller adds its own after finding the server.
+    pub session: Session = Session {}
+}
+
+// StreamApp carries the server's capabilities into the reactor without a global Blood state.
+pub layer EditorApp(state: view std.sync.Mutex<Server>): http.StreamApp needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, Native
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: Vec<http.Method> = [.Get, .Post, .Put, .Delete, .Patch, .Options]
+        // Every route needs its own number, although dispatch reads the path itself.
+        let id: u32 = 0
+        for method in methods {
+            b.add(method, "/", id)?
+            b.add(method, "/*path", id + 1)?
+            id += 2
+        }
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        state.with { mut s =>
+            try { authorize(s.port, s.token, req.head, req.rx.view_of())? } catch {
+                Refused { status, message } => {
+                    let reply = error_reply(status, message)
+                    reply.headers = HEADERS
+                    return .Reply(move reply)
+                }
+            }
+            if req.head.content_length > MAX_BODY {
+                let reply = error_reply(413, "Send a request no larger than 40 MB.")
+                reply.headers = HEADERS
+                return .Reply(move reply)
+            }
+            http.HeadVerdict.for_head(req.head)
+        }
+    }
+
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        state.with { mut s => dispatch(mut s, id, req.wire(), req.rx.view_of(), date, close, mut tx) }
+    }
+
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
+        state.with { mut s =>
+            disconnect(mut s, id)
+        }
+    }
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) { detached.close() }
+}
+
+pub const KEPT_MS: u64 = 900000
+
+// Expire one-time links, see to the pictures, the searches and the cut-outs that were asked for, and save before evicting a replica.
+pub fn housekeeping(mut s: Server, date: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, Native } {
+    let codes = s.codes.keys_view().to_vec()
+    for code in codes {
+        if s.codes.get_cloned(code) is .Some(entry) && entry.until <= s.now { let _ = s.codes.remove(code) }
+    }
+    if !s.waits.is_empty() { waits_tick(mut s, date) }
+    if !s.links.is_empty() || !s.uploads.is_empty() { links_tick(mut s) }
+    if !s.planned.is_empty() {
+        for ticket in s.planned.keys_view().to_vec() {
+            if s.planned.get_cloned(ticket) is .Some(plan) && plan.until <= s.now { let _ = s.planned.remove(ticket) }
+        }
+    }
+    renderer_tick(mut s, date)
+    finders_tick(mut s, date)
+    if !s.font_jobs.is_empty() || !s.font_queue.is_empty() || s.font_sweep != 0 { fonts_tick(mut s, date) }
+    if !s.cuts.is_empty() || !s.cutters.is_empty() { cuts_tick(mut s, date) }
+    // Only somebody who sees Home can use the answer.
+    if !s.homes.is_empty() || !s.update_jobs.is_empty() { update_tick(mut s) }
+    if !s.kits.is_empty() { kits_tick(mut s, date) }
+    let designs = s.designs.keys_view().to_vec()
+    for id in designs {
+        let .Some(meta) = s.designs.get_cloned(id) else { continue }
+        // The history lives with the open design. One that was changed stays long enough for an agent to think and then undo.
+        let evict = meta.windows == 0 && !(s.waits.any { item => item.design == id }) && s.now >= meta.unobserved + if meta.changed { KEPT_MS } else { 60000 }
+        if evict || (meta.due != 0 && meta.due <= s.now) {
+            let saved: Option<()> = try save_design(mut s, id)
+            if saved.is_some() && evict {
+                let _ = try js("close", [id.clone()])
+                let _ = s.designs.remove(id)
+            } else if saved.is_none() {
+                // Retry a failed save after a short delay, preserving its dirty record.
+                meta.due = s.now + 500
+                s.designs.insert(id.clone(), move meta)
+            }
+        }
+    }
+    // Reading every design is only worth it after a request or a closed window could have changed the list.
+    if !s.homes.is_empty() && s.check_home != 0 && s.now >= s.next_home {
+        s.check_home = 0
+        s.next_home = s.now + 500
+        if (try home_list(mut s)) is .Ok(current) {
+            if current != s.last_home {
+                s.last_home = move current
+                let homes = s.homes.clone()
+                for conn in homes { event_to(mut s, conn, "changed", s.last_home, false) }
+            }
+        }
+    }
+}
+
+pub fn idle(s: Server) -> bool {
+    !s.stay && s.windows.is_empty() && s.waits.is_empty() && s.drawings.is_empty() && s.finders.is_empty() && s.font_jobs.is_empty() && s.font_queue.is_empty() && s.cuts.is_empty() && s.kits.is_empty() && s.uploads.is_empty() && s.now >= s.last_request + 900000
+}
+
+// The reactor limits queued bytes independently for each connection. A final raw frame
+// is followed by a close only once the socket has flushed it.
+priv fn deliver(mut reactor: http.Reactor, transport: http.SocketTransport, mut s: Server)
+needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, Native } {
+    let outbox = std.mem.take(mut s.outbox)
+    for item in outbox {
+        let sent = reactor.push_sse_raw_sockets(transport, item.conn, item.bytes.view_of(), s.now)
+        if item.finish && (sent == .Sent || sent == .Queued) { s.closing.push(item.conn) }
+    }
+    let closing = std.mem.take(mut s.closing)
+    for conn in closing {
+        if reactor.stream_queued(conn) is .Some(queued) {
+            if queued == 0 { let _ = reactor.close_stream_sockets(transport, conn) }
+            else { s.closing.push(conn) }
+        }
+    }
+    for item in reactor.take_closed_streams() {
+        disconnect(mut s, item.id)
+    }
+}
+
+priv fn serve_loop(listener: std.os.Fd, move s: Server) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Process,
+    std.sys.Env, std.sys.Random, Native
+} fails { std.sys.IoError, Refused } {
+    let state = std.sync.Mutex.new(move s)
+    defer dispose(std.sync.Mutex.into_inner(move state))
+    let raw = listener.borrow().raw_fd()
+    let transport = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(CONFIG, raw, 128)?
+    defer reactor.close_sockets(transport)
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { let _ = try signals.close() }
+    provide { EditorApp(state) } {
+        let router = http.compile_stream_app() ?? fail Refused { status: 500, message: "desma could not configure its routes. Rebuild the server." }
+        // A bounded wait also services pipes, save timers, and the delayed picture queue.
+        let running = try {
+            let now = mono_ms()
+            while !(state.with { current => current.stop || idle(current) }) && std.sys.Signals.try_recv(signals)?.is_none() {
+                let wait_ms: u64 = state.with { current =>
+                    // A search can have more of its answer ready on the pipe.
+                    if (current.finders.any { item => !item.output.is_empty() }) || (current.font_jobs.any { item => !item.bytes.is_empty() }) { 2 }
+                    else if !current.font_jobs.is_empty() || !current.font_queue.is_empty() { 5 }
+                    else if current.draw_warm_at != 0 || !current.closing.is_empty() || !current.drawings.is_empty() ||
+                        !current.finders.is_empty() || !current.cuts.is_empty() || !current.cutters.is_empty() || !current.kits.is_empty() { 25 }
+                    else { 250 }
+                }
+                reactor.wait_capped(now, wait_ms)?
+                now = mono_ms()
+                let date = http.date_header(std.sys.Clock.wall())
+                state.with { mut current => current.now = now }
+                reactor.dispatch_stream_service_sockets(transport, router, http.Now { ms: now, date })?
+                state.with { mut current =>
+                    housekeeping(mut current, date)
+                    deliver(mut reactor, transport, mut current)
+                    renderer_warm(mut current)
+                }
+            }
+        }
+        let saved = state.with { mut current =>
+            write_due_links(mut current, true)
+            save_all(mut current)
+        }
+        if running is .Err(error) { fail error }
+        if !saved { fail Refused { status: 500, message: "Some designs could not be saved. Check the state folder." } }
+    }
+}
+
+// Both serve and ensure use the same private lock to detect an active or starting server.
+pub fn open_server_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/server.lock"), .ReadWriteCreateNoFollow, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if std.sys.Fs.stat_fd(lock)?.kind != .File { fail Refused { status: 500, message: "Use a regular file for server.lock." } }
+    move lock
+}
+
+// An open page keeps its unsent edits only while the address stays the same, so a new server first
+// tries the port of the one before it. Another program can hold 4187 at any start.
+pub fn last_port(root: str) -> u16 needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$root/server.port", 8) else { return 4187 }
+    let port = std.num.parse_u64(std.text.from_utf8_slice(bytes.view_of()) ?? "") ?? 4187
+    if port < 1024 || port > 65535 { 4187 } else { port.to_u16() }
+}
+
+// Use the same bundled guide whether the binary is installed or built beside its checkout.
+pub fn load_design_host(exe: str) -> str needs { std.sys.Fs, std.sys.Env, Native } fails { std.sys.IoError, BridgeError } {
+    let binary = std.path.parent(exe) ?? "."
+    let parent = std.path.parent(binary) ?? "."
+    let resources = "$parent/Resources"
+    let web = std.sys.Env.var_non_empty("DESMA_WEB") ?? if directory("$resources/web") { "$resources/web" } else if directory("$binary/web") { "$binary/web" } else { "$parent/web" }
+    let script = std.sys.Env.var_non_empty("DESMA_HOST") ?? if regular("$resources/host.js") { "$resources/host.js" } else { "$binary/host.js" }
+    let source = std.sys.Fs.read_regular_bounded_nofollow(script, MAX_BODY)?
+    load_host(source.view_of())?
+    web
+}
+
+// Set up the private files, hold the server lock and start the reactor.
+pub fn serve(root: str, port: Option<u16>, stay: bool) -> () needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Process, Native
+} fails { Refused, std.sys.IoError, BridgeError } {
+    let exe = executable()?
+    let build = build_id(exe)?
+    prepare_state(root)?
+    let lock = open_server_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Refused { status: 409, message: "desma is already running for this state folder. Run desma ensure." }
+        _ => ?
+    }
+    clear_runs(root)
+    clear_cut(root)
+    clear_work(root)
+    let web = load_design_host(exe)?
+    defer Native.js_close()
+    let listener = if port is .Some(explicit) { http.listen_on(http.LOOPBACK, explicit)? } else {
+        try { http.listen_on(http.LOOPBACK, last_port(root))? } catch {
+            _ => try { http.listen_on(http.LOOPBACK, 4187)? } catch {
+                std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRINUSE => http.listen_on(http.LOOPBACK, 0)?
+                _ => ?
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    // The reactor accepts until the queue is empty, so a blocking listener would stop the whole server there.
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port_found = std.sys.Net.local_port(listener)?
+    // A failure to remember the port must not stop the server. The next one then uses the usual port.
+    let _ = try durable("$root/server.port", std.bytes.of_str("$port_found"))
+    let token = random_hex(32)?
+    let marker = "$root/server.json"
+    let endpoint = Endpoint { url: address(port_found), port: port_found, token: token.clone(),
+        pid: Native.pid(), version: VERSION, build: build.clone() }
+    durable(marker, std.bytes.of_str(std.json.encode(endpoint)))?
+    defer { let _ = try std.sys.Fs.remove(marker) }
+    let now = mono_ms()
+    let draw = std.sys.Env.var_non_empty("DESMA_DRAW") ?? ""
+    // Only a stand-in uses a shorter idle limit, so a smoke run can watch it retire in seconds.
+    let draw_idle_ms = if draw.is_empty() { RENDERER_IDLE_MS }
+        else { std.num.parse_u64(std.sys.Env.var_non_empty("DESMA_TEST_DRAW_IDLE_MS") ?? "") ?? RENDERER_IDLE_MS }
+    let s = Server { root: root.clone(), web, port: port_found, token, build, now, last_request: now, stay, draw, draw_idle_ms,
+        font_worker: std.sys.Env.var_non_empty("DESMA_FONT") ?? "", font_sweep: if directory("$root/fonts") { now + 1000 } else { 0 },
+        update_off: (std.sys.Env.var_non_empty("DESMA_NO_UPDATE") ?? "0") != "0", update_worker: std.sys.Env.var_non_empty("DESMA_UPDATE") ?? "",
+        find: std.sys.Env.var_non_empty("DESMA_FIND") ?? "", cutter: std.sys.Env.var_non_empty("DESMA_CUT") ?? "", work: std.sys.Env.var_non_empty("DESMA_WORK") ?? "" }
+    serve_loop(listener, move s)?
+}
+
+// Called once at startup, when this process holds the state folder's lock and so nothing in runs/ is in use. A server that
+// was killed leaves its runs' messages and pictures there. claude/ is where earlier versions kept those folders.
+pub fn clear_runs(root: str) needs { std.sys.Fs } {
+    if !regular("$root/runs.cleaned") && (try std.sys.Fs.list("$root/runs")) is .Ok(entries) {
+        let clean = true
+        for entry in entries {
+            if entry.kind == .Dir && entry.name.len() == 32 && std.enc.is_lower_hex(entry.name) {
+                if (try std.sys.Fs.remove_tree("$root/runs/${entry.name}")).is_err() { clean = false }
+            }
+        }
+        if clean { let _ = try durable("$root/runs.cleaned", b"") }
+    }
+    // Removing a folder fails while something is in it, which is what keeps one with contents.
+    if directory("$root/claude") { let _ = try std.sys.Fs.remove("$root/claude") }
+}
+
+// Unwind child ownership when the server state is released, including failed startup.
+pub fn dispose(move s: Server) needs { std.sys.Process } {
+    let Server { renderers, finders, font_jobs, update_jobs, cutters, kits, .. } = move s
+    update_jobs.drain_with { move item =>
+        let UpdateJob { child, .. } = move item
+        child.abort()
+    }
+    font_jobs.drain_with { move item =>
+        let FontJob { child, .. } = move item
+        child.abort()
+    }
+    kits.drain_with { move item =>
+        let KitJob { child, .. } = move item
+        child.drain_with { move one => one.abort() }
+    }
+    cutters.drain_with { move item =>
+        let Cutter { child, .. } = move item
+        child.abort()
+    }
+    finders.drain_with { move item =>
+        let Finder { child, .. } = move item
+        child.abort()
+    }
+    renderers.drain_with { move item =>
+        let Renderer { child, .. } = move item
+        child.abort()
+    }
+}

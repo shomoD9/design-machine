@@ -1,0 +1,1906 @@
+// Exercises the editor's HTTP service and the desma commands in the Blood test runner without a socket.
+namespace server
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const HOST: str = "127.0.0.1:4187"
+
+// Tests bundle the real document modules in memory. Desma itself requires no Node runtime.
+priv fn bundled() -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["scripts/host-js.mjs"]
+    let out = std.sys.run_bytes(std.sys.Command { program: "node", args, cwd: "", stdout: .Capture, stderr: .Capture,
+        timeout_ns: 5000000000 }, 1048576)?
+    assert out.status == .Code { code: 0 }
+    out.stdout.clone()
+}
+
+priv fn request(method: http.Method, path: str) -> http.TestReq {
+    http.TestReq.new(method, path).host(HOST).bearer(TOKEN)
+}
+
+priv fn call(req: http.TestReq) -> http.TestRes needs { http.StreamApp } { http.call_stream(req, CONFIG) }
+
+test "desma gates every editor and CLI route before serving the request" {
+    provide { std.sys.Host, Native } {
+        let state = std.sync.Mutex.new(Server { root: "", web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let routes: Vec<(http.Method, str)> = [
+                (.Get, "/"), (.Get, "/edit"), (.Get, "/editor.js"), (.Get, "/fonts/DepartureMono-Regular.otf"),
+                (.Get, "/api/designs"), (.Post, "/api/designs"), (.Get, "/api/designs/known"),
+                (.Post, "/api/designs/known/copy"), (.Post, "/api/designs/known/rename"),
+                (.Delete, "/api/designs/known"), (.Post, "/api/removed/known/restore"),
+                (.Get, "/api/designs/known/live?client=a"), (.Post, "/api/designs/known/run"),
+                (.Post, "/api/designs/known/agent"), (.Get, "/api/designs/known/thumb"),
+                (.Put, "/api/designs/known/thumb"), (.Post, "/api/designs/known/draw"),
+                (.Put, "/api/answers/ask-id"), (.Get, "/api/draw?key=0"), (.Get, "/api/draw/ask-id"), (.Post, "/api/draw/ask-id"),
+                (.Post, "/api/picture"), (.Get, "/draw.html"), (.Get, "/api/designs/known/history"), (.Post, "/api/designs/known/step"), (.Post, "/api/pictures"),
+                (.Post, "/api/photos"), (.Post, "/api/photos/keep"), (.Get, "/api/designs/known/credits"), (.Post, "/api/pictures/cut"),
+                (.Get, "/pictures/0123456789abcdef0123456789abcdef.png"),
+                (.Get, "/api/home"), (.Get, "/api/connection"), (.Post, "/api/connection/extension"), (.Post, "/api/connection/open"),
+                (.Post, "/api/designs/known/unlink"), (.Post, "/api/designs/known/wait"),
+                (.Get, "/api/guide"), (.Get, "/api/update"), (.Post, "/api/quit"), (.Post, "/api/link"),
+                (.Get, "/brand"), (.Get, "/api/brands"), (.Post, "/api/brands"),
+                (.Get, "/api/brands/brand--known/uses?colour=%23000000"), (.Post, "/api/brands/brand--known/recolour"),
+                (.Post, "/api/brands/brand--known/export"), (.Get, "/api/brands/brand--known/guidelines"),
+                (.Get, "/api/brands/starters"), (.Get, "/api/brands/starters/known/picture"), (.Post, "/api/files?name=a.pdf"),
+                (.Get, "/files/0123456789abcdef0123456789abcdef.pdf"), (.Delete, "/api/designs/brand--known"),
+                (.Get, "/api/templates"), (.Post, "/api/templates"), (.Delete, "/api/templates/template--known"),
+                (.Post, "/api/templates/template--known/use"),
+            ]
+            for (method, path) in routes {
+                let no_token = call(http.TestReq.new(method, path).host(HOST))
+                assert no_token.status == 401
+                assert no_token.has_header("X-Content-Type-Options")
+                assert no_token.has_header("Cross-Origin-Resource-Policy")
+                assert no_token.has_header("Referrer-Policy")
+                assert call(http.TestReq.new(method, path).host("example.invalid").bearer(TOKEN)).status == 403
+                if method != .Get {
+                    assert call(request(method, path).header("Origin", "http://example.invalid")).status == 403
+                }
+            }
+            assert call(http.TestReq.get("/api/hello").host(HOST)).status == 200
+            assert call(http.TestReq.get("/api/hello").host("example.invalid")).status == 403
+            assert call(http.TestReq.get("/enter").host("example.invalid")).status == 403
+            assert call(http.TestReq.head("/api/hello").host(HOST)).status == 401
+            assert call(http.TestReq.get("/").host("localhost:4187").header("Cookie", "x=y; desma=$TOKEN")).status == 200
+            // Home can frame the editor from this server. The other pages remain outside frames.
+            assert call(request(.Get, "/")).header("Content-Security-Policy") == .Some("frame-ancestors 'none'")
+            assert call(request(.Get, "/brand")).header("Content-Security-Policy") == .Some("frame-ancestors 'none'")
+            assert call(request(.Get, "/index.html")).header("Content-Security-Policy") == .Some("frame-ancestors 'none'")
+            assert call(request(.Get, "/edit?wait")).header("Content-Security-Policy") == .Some("frame-ancestors 'self'")
+            assert call(request(.Head, "/edit")).body.is_empty()
+            assert call(request(.Get, "/edit")).has_header("ETag")
+        }
+    }
+}
+
+// Keep small app bundles in the test state so validation can use a real plist without opening an installed app.
+priv fn client_fixture(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$path/Contents")?
+    std.sys.write_text("$path/Contents/Info.plist", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.shomo.client-fixture</string></dict></plist>
+        """.trim())?
+}
+
+test "client records upgrade old files, refresh after a day and distinguish names and app paths" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-clients")?
+        defer temp.close()?
+        let root = temp.path()
+        let folder = "$root/clients"
+        let first = "$root/first/Terminal.app"
+        let second = "$root/second/Terminal.app"
+        client_fixture(first)?
+        client_fixture(second)?
+        private_directory(folder)?
+
+        let legacy = "$folder/codex.json"
+        let old = "{\"name\":\"Codex\",\"version\":\"old\",\"at\":${wall_ms()}}"
+        durable(legacy, std.bytes.of_str(old))?
+        assert register_client(root, ClientRegistration { name: "Codex", version: "unknown", at: 0 })
+        assert stored_text(legacy)? == old
+        assert register_client(root, ClientRegistration { name: "Codex", version: "new", at: 0, app: first.clone() })
+        assert !std.sys.Fs.exists(legacy)?
+        let id = client_id("Codex", first)
+        let path = "$folder/$id.json"
+        let saved = stored_text(path)?
+        assert client_record(path).get()?.app == first
+        assert register_client(root, ClientRegistration { name: "Codex", version: "daily", at: 0, app: first.clone() })
+        assert stored_text(path)? == saved
+        durable(path, std.bytes.of_str(std.json.encode(ClientRegistration { name: "Codex", version: "old", at: 1, app: first.clone() })))?
+        assert register_client(root, ClientRegistration { name: "Codex", version: "fresh", at: 0, app: first.clone() })
+        assert client_record(path).get()?.version == "fresh"
+        assert register_client(root, ClientRegistration { name: "Codex", version: "other", at: 0, app: second.clone() })
+        assert register_client(root, ClientRegistration { name: "Codex", version: "unknown", at: 0 })
+        assert client_records(root).len() == 2 && client_id("Codex", second) != id
+
+        let long = "x".repeat(100)
+        assert valid_id(client_id(long, first)) && client_id(long, first).len() <= 72
+        assert client_id("one two", first) != client_id("one-two", first)
+        assert !register_client(root, ClientRegistration { name: "", version: "", at: 0, app: "Terminal.app" })
+        assert register_client(root, ClientRegistration { name: "Other", version: "", at: 0, app: "$root/first/../second/Terminal.app" })
+        assert client_record("$folder/${client_id("Other", "")}.json").get()?.app.is_empty()
+    }
+}
+
+test "connection lists public app metadata and refuses missing clients and invalid app paths" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-connection")?
+        defer temp.close()?
+        let root = temp.path()
+        let app = "$root/夜 \"with spaces\".app"
+        let gone = "$root/Gone.app"
+        client_fixture(app)?
+        client_fixture(gone)?
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let get = request(.Get, "/api/connection")
+            let listing = call(get)
+            assert listing.status == 200 && raw(std.json.Cursor.new(listing.body).field("clients")?)? == "[]"
+
+            assert register_client(root, ClientRegistration { name: "", version: "", at: 0, app: app.clone() })
+            assert register_client(root, ClientRegistration { name: "Named", version: "ready", at: 0, app: app.clone() })
+            assert register_client(root, ClientRegistration { name: "Gone", version: "", at: 0, app: gone.clone() })
+            let folder = "$root/clients"
+            // Read old records, omit their duplicates and ignore records that cannot be read as JSON.
+            durable("$folder/named.json", b"{\"name\":\"Named\",\"version\":\"old\",\"at\":2}")?
+            durable("$folder/legacy.json", b"{\"name\":\"Legacy\",\"version\":\"old\",\"at\":1}")?
+            durable("$folder/broken.json", b"{broken")?
+            std.sys.Fs.symlink("$folder/legacy.json", "$folder/alias.json")?
+            std.sys.Fs.remove("$gone/Contents/Info.plist")?
+
+            let reply = call(request(.Get, "/api/connection"))
+            assert reply.status == 200
+            let listing = raw(std.json.Cursor.new(reply.body).field("clients")?)?
+            assert !listing.contains(root)
+            let clients = std.json.decode_bytes<Vec<ConnectedClient>>(std.bytes.of_str(listing))?
+            assert clients.len() == 3
+            let named = clients.find_index { item => item.id == client_id("Named", app) }.get()?
+            assert clients[named].name == "Named" && clients[named].version == "ready" && clients[named].at > 2
+            assert clients[named].app == "夜 \"with spaces\"" && clients[named].bundle == "dev.shomo.client-fixture"
+            assert clients.any { item => item.id == "legacy" && item.app.is_empty() && item.bundle.is_empty() && item.at == 1 }
+            assert clients.any { item => item.name == "Gone" && item.app.is_empty() && item.bundle.is_empty() }
+
+            for id in ["unknown", "legacy", "broken", "alias", "../named", "named.json", "a%2fb", "", client_id("Gone", gone)] {
+                let missing = call(request(.Post, "/api/connection/open").body_json("{\"client\":${quoted(id)}}"))
+                assert missing.status == 404 && missing.body_text()?.contains("agent")
+            }
+            // The opener checks stored paths again, even for a file written by an older process.
+            durable("$folder/bad-path.json", std.bytes.of_str(std.json.encode(ClientRegistration {
+                name: "Bad path", version: "", at: 3, app: "$root/../${std.path.file_name(root) ?? ""}/夜 \"with spaces\".app"
+            })))?
+            assert call(request(.Post, "/api/connection/open").body_json("{\"client\":\"bad-path\"}")).status == 404
+        }
+    }
+}
+
+test "an old session header works and an existing link records its app once per server" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-client-link")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "", port: 4187, token: TOKEN }
+        defer dispose(move s)
+        let id = "known"
+        private_directory(design_dir(root, id))?
+        let app = "$root/Code.app"
+        client_fixture(app)?
+        let key = session_digest("claude", "session")
+        let old = "{\"key\":\"$key\",\"agent\":\"Claude\"}"
+        let who = wire_session(std.enc.hex_str(std.bytes.of_str(old)))?
+        assert who.app.is_empty() && !who.claude_code
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        begin_link(mut s, id, who, conn, false)?
+        let original = s.links.get_cloned(id).get()?
+        let link = original[0].id.clone()
+        let newer = Session { app: app.clone(), claude_code: true, ..who }
+        begin_link(mut s, id, newer, conn, false)?
+        let current = s.links.get_cloned(id).get()?
+        assert current.len() == 1 && current[0].id == link
+        assert current[0].agent == "Claude"
+        let file = "$root/clients/${client_id("claude-code", app)}.json"
+        assert client_record(file).get()?.app == app
+        // If the disk changes while the server runs, ordinary calls still skip registration.
+        std.sys.Fs.remove(file)?
+        begin_link(mut s, id, newer, conn, false)?
+        assert !std.sys.Fs.exists(file)?
+        s.client_apps = Map.new()
+        begin_link(mut s, id, newer, conn, false)?
+        assert std.sys.Fs.exists(file)?
+    }
+}
+
+test "desma exchanges a one-time code and refuses expired links" {
+    provide { std.sys.Host, Native } {
+        let state = std.sync.Mutex.new(Server { root: "", web: "web", port: 4187, token: TOKEN, now: 11 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let link = call(request(.Post, "/api/link").header("Origin", "http://127.0.0.1:4187"))
+            assert link.status == 200
+            let url = std.json.Cursor.new(link.body).field("url")?.as_str()?
+            let path = url[url.find("/enter")?..url.len()].clone()
+            let entered = call(http.TestReq.get(path).host(HOST))
+            assert entered.status == 303
+            assert entered.header("Set-Cookie").is_some()
+            assert call(http.TestReq.get(path).host(HOST)).status == 401
+            let expired = call(request(.Post, "/api/link"))
+            let address = std.json.Cursor.new(expired.body).field("url")?.as_str()?.clone()
+            state.with { mut s => s.now += 60000 }
+            assert call(http.TestReq.get(address[address.find("/enter")?..address.len()].clone()).host(HOST)).status == 401
+        }
+    }
+}
+
+test "desma routes order revisions, remember duplicate results and save the portable record" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-routes")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let source = bundled()?
+        load_host(source)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let created = call(request(.Post, "/api/designs").body_json("{\"name\":\"Test Design\"}"))
+            assert created.status == 201
+            let id = std.json.Cursor.new(created.body).field("id")?.as_str()?
+            assert id.starts_with("test-design-")
+            let base = "/api/designs/$id"
+            assert call(request(.Get, "$base/live?client=first")).status == 200
+            assert call(request(.Get, "$base/live?client=second")).status == 200
+            let batch = "{\"client\":\"first\",\"commands\":[{\"id\":\"rename-1\",\"at\":1,\"do\":\"apply\",\"ops\":[{\"op\":\"design.set\",\"set\":{\"name\":\"New name\"}}]}]}"
+            let accepted = call(request(.Post, "$base/run").body_json(batch))
+            assert accepted.status == 200
+            assert std.json.Cursor.new(accepted.body).field("rev")?.as_u64()? == 1
+            assert call(request(.Post, "$base/run").body_json(batch)).body == accepted.body
+            let next = call(request(.Post, "$base/agent").body_json("{\"ops\":[{\"op\":\"add\",\"el\":{\"kind\":\"shape\",\"x\":0,\"y\":0,\"w\":3,\"h\":3}}]}"))
+            assert next.status == 200
+            assert std.json.Cursor.new(next.body).field("rev")?.as_u64()? == 2
+            assert !(stored_text(design_file(root, id))?).contains("New name")
+            assert call(request(.Post, "/api/quit")).status == 204
+            let saved = stored_text(design_file(root, id))?
+            assert saved.contains("New name")
+            assert saved.contains("\"kinds\":{}")
+        }
+    }
+}
+
+test "desma protects state paths and lists broken JSON in place" {
+    provide { std.sys.Host, Native } {
+        assert valid_id("valid-1")
+        assert !valid_id(".") && !valid_id("..") && !valid_id("/tmp") && !valid_id("a%2fb")
+        assert !picture_name("../0123456789abcdef0123456789abcdef.png")
+        let temp = std.r#test.TempDir.with_prefix("desma-paths")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let broken = design_dir(root, "broken")
+        std.sys.Fs.create_dir_mode(broken, 0o700)?
+        std.sys.write_text("$broken/design.json", "{not-json")?
+        let absolute = std.sys.Fs.resolve(broken)?
+        std.sys.Fs.symlink(absolute, design_dir(root, "symlink"))?
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            for path in ["/api/designs/../server.json", "/api/designs/a%2Fb", "/api/designs/%2Ftmp",
+                "/api/designs/symlink", "/pictures/../server.json", "/../AGENTS.md"] {
+                assert call(request(.Get, path)).status >= 400
+            }
+            let listing = call(request(.Get, "/api/designs"))
+            assert listing.status == 200
+            assert listing.body_text()?.contains("\"broken\":true")
+            assert !listing.body_text()?.contains("symlink")
+            assert call(request(.Get, "/api/designs/broken")).status == 422
+            assert stored_text("$broken/design.json")? == "{not-json"
+        }
+    }
+}
+
+test "desma bounds uploads and preserves an existing target when atomic rename fails" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-upload")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let target = "$root/failing-target"
+        std.sys.Fs.create_dir_mode(target, 0o700)?
+        std.sys.write_text("$target/keep", "old record")?
+        assert (try durable(target, b"new record")).is_err()
+        assert stored_text("$target/keep")? == "old record"
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let made = call(request(.Post, "/api/designs").body_json("{\"name\":\"Uploads\"}"))
+            let id = std.json.Cursor.new(made.body).field("id")?.as_str()?
+            let image = b"\x89PNG\r\n\x1a\n"
+            let thumb = "/api/designs/$id/thumb"
+            assert call(request(.Put, thumb).body_bytes(b"other")).status == 415
+            let big = Vec.filled(MAX_THUMB + 1, 0u8)
+            assert call(request(.Put, thumb).body_bytes(big)).status == 413
+            assert call(request(.Put, thumb).body_bytes(image)).status == 204
+            assert call(request(.Get, thumb)).body == image.to_vec()
+            // A copy carries its thumbnail before a window has opened it.
+            let copy = call(request(.Post, "/api/designs/$id/copy"))
+            assert copy.status == 201
+            let copied_id = std.json.Cursor.new(copy.body).field("id")?.as_str()?
+            assert call(request(.Get, "/api/designs/$copied_id/thumb")).body == image.to_vec()
+            // A picture older than the design is not one of it as it is now.
+            let folder = design_dir(root, id)
+            assert pictured(folder, 0) && !pictured(folder, 9000000000000) && !pictured("$folder/none", 0)
+            assert call(request(.Post, "/api/pictures").body_bytes(b"unknown")).status == 415
+            let upload = request(.Post, "/api/pictures").body_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+            let pic = call(upload)
+            assert pic.status == 201
+            assert call(upload).body == pic.body
+            let src = std.json.Cursor.new(pic.body).field("src")?.as_str()?
+            assert call(request(.Get, src)).has_header("Content-Security-Policy")
+            let huge = request(.Post, "/api/pictures").body_bytes(Vec.filled(MAX_BODY + 1, 0u8))
+            assert call(huge).status == 413
+        }
+    }
+}
+
+test "desma leaves the home list alone across idle housekeeping ticks" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-home")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 }
+        defer dispose(move s)
+        s.homes.push(http.ConnId { slot: 0, gen: 1 })
+        // A request schedules one scan. The next eligible tick should leave its scan deadline alone.
+        s.check_home = 1
+        housekeeping(mut s, b"")
+        assert s.last_home == "{\"designs\":[],\"brands\":[],\"templates\":\"\"}"
+        assert s.next_home == 600
+        s.outbox.clear()
+        s.now = 1100
+        housekeeping(mut s, b"")
+        assert s.next_home == 600
+        assert s.outbox.is_empty()
+    }
+}
+
+const PAGE: http.ConnId = http.ConnId { slot: 0, gen: 1 }
+
+test "desma clears runs left by a server that was killed and an empty folder of an earlier version" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desma-left")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        std.sys.Fs.make_dir_all("$root/claude/kept")?
+        std.sys.Fs.make_dir_all("$root/runs/0123456789abcdef0123456789abcdef")?
+        std.sys.Fs.make_dir_all("$root/runs/notes")?
+        std.sys.write_text("$root/runs/0123456789abcdef0123456789abcdef/message.txt", "Hello")?
+        clear_runs(root)
+        assert std.sys.Fs.list("$root/runs")?.len() == 1 && directory("$root/runs/notes")
+        assert directory("$root/claude/kept")
+        std.sys.Fs.remove("$root/claude/kept")?
+        clear_runs(root)
+        assert !std.sys.Fs.exists("$root/claude")?
+    }
+}
+
+// A stand-in for "desma draw" that writes a line and waits, or ends at once. The tests of "desma find" use one too.
+priv fn stand_in(root: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/draw"
+    let file = std.sys.AtomicFile.create(path, 0o700)?
+    try { file.write_all(std.bytes.of_str("#!/bin/sh\n$body\n"))? } catch {
+        e => {
+            file.abort()
+            fail e
+        }
+    }
+    file.commit_durable(.Stable)?
+    path
+}
+
+// The body of the answer that a request got, read from what waits to be sent on its connection.
+priv fn sent_to(s: Server, conn: http.ConnId) -> str {
+    let text = ""
+    for item in s.outbox { if item.conn == conn { text = "$text${item.bytes.to_str() ?? "?"}" } }
+    text
+}
+
+test "only an agent working on a design or brand leaves a hint to draw" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-hints")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 1000 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let who = std.enc.hex_str(std.bytes.of_str(std.json.encode(Session { key: "a".repeat(64), agent: "First" })))
+            let name = "{\"name\":\"Window design\"}"
+            let made = call(request(.Post, "/api/designs").body_json(name))
+            assert made.status == 201
+            let id = std.json.Cursor.new(made.body).field("id")?.as_str()?
+            let path = "/api/designs/$id"
+            let edit = "{\"ops\":[{\"op\":\"page.set\",\"id\":\"page-1\",\"set\":{\"bg\":\"#123456\"}}]}"
+            assert call(request(.Get, path)).status == 200
+            assert call(request(.Post, "$path/agent").body_json(edit)).status == 200
+            // Even with a session, listings, a home link, window streams and rejected edits leave no hint.
+            for leaf in ["/api/designs", "/api/brands", "/api/hello", "/api/connection", "$path/history"] {
+                assert call(request(.Get, leaf).header("X-Desma-Session", who)).status == 200
+            }
+            assert call(request(.Post, "/api/link").header("X-Desma-Session", who)).status == 200
+            assert call(request(.Post, "$path/agent").header("X-Desma-Session", who).body_json("{")).status == 400
+            assert !state.with { s => s.draw_hint }
+            let signs: Vec<(http.Method, str, str, u16)> = [
+                (.Post, "/api/designs", "{\"name\":\"Agent design\"}", 201),
+                (.Post, "/api/brands", "{\"name\":\"Agent brand\"}", 201),
+                (.Get, path.clone(), "", 200),
+                (.Post, "$path/agent", edit, 200),
+                (.Post, "/api/link", "{\"design\":\"$id\"}", 200),
+            ]
+            for (method, leaf, body, status) in signs {
+                assert call(request(method, leaf).header("X-Desma-Session", who).body_json(body)).status == status
+                assert state.with { mut s =>
+                    let queued = s.draw_hint && s.renderers.is_empty()
+                    s.draw_hint = false
+                    queued
+                }
+            }
+        }
+    }
+}
+
+// Advance a reactor turn and, if it schedules a warm start, the turn at that deadline.
+priv fn warm_tick(mut s: Server) needs { std.sys.Process, std.sys.Random, Native } {
+    renderer_tick(mut s, b"")
+    renderer_warm(mut s)
+    if s.draw_warm_at > s.now {
+        assert s.renderers.is_empty()
+        s.now = s.draw_warm_at
+        renderer_warm(mut s)
+    }
+}
+
+test "a hint readies one renderer for a waiting picture and keeps it until the idle limit" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-warm")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN,
+            now: 1000, draw_idle_ms: 3000, draw: stand_in(root, "exec cat")? })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let page = http.ConnId { slot: 1, gen: 1 }
+            let client = http.ConnId { slot: 2, gen: 1 }
+            let (key, code, started) = state.with { mut s =>
+                s.draw_hint = true
+                warm_tick(mut s)
+                assert s.renderers.len() == 1 && s.drawings.is_empty()
+                (s.renderers[0].key.clone(), s.renderers[0].code.clone(), s.now)
+            }
+            let path = "/enter?code=$code"
+            let entered = call(http.TestReq.get(path).host(HOST))
+            assert entered.status == 200 && entered.header("Set-Cookie").is_some()
+            assert entered.header("Cache-Control") == .Some("no-store") && entered.body_text()?.contains("draw.js")
+            assert call(http.TestReq.get(path).host(HOST)).status == 401
+            state.with { mut s =>
+                s.now += 999
+                s.draw_hint = true
+                ask_drawing(mut s, "{}", false, client)?
+                warm_tick(mut s)
+                assert s.renderers.len() == 1 && s.renderers[0].key == key && s.renderers[0].used == started
+                assert !s.drawings[0].sent && sent_to(s, page).is_empty()
+                attach_renderer(mut s, key, page)?
+                renderer_tick(mut s, b"")
+                let id = s.drawings[0].id.clone()
+                assert s.drawings[0].sent && sent_to(s, page).contains(id)
+                s.outbox.clear()
+                renderer_tick(mut s, b"")
+                assert sent_to(s, page).is_empty()
+                answer_drawing(mut s, id, "text/plain", b"done", b"")?
+                // A further sign keeps the idle process through the previous deadline.
+                s.now += 1000
+                s.draw_hint = true
+                warm_tick(mut s)
+                s.now += s.draw_idle_ms - 1
+                renderer_tick(mut s, b"")
+                assert s.renderers.len() == 1 && s.renderers[0].key == key
+                s.now += 1
+                renderer_tick(mut s, b"")
+                assert s.renderers.is_empty()
+                // A renderer that readied but never drew also ends at the idle limit.
+                s.draw_hint = true
+                warm_tick(mut s)
+                attach_renderer(mut s, s.renderers[0].key.clone(), page)?
+                s.now += s.draw_idle_ms
+                warm_tick(mut s)
+                assert s.renderers.is_empty()
+            }
+        }
+    }
+}
+
+test "a silent speculative start pauses hints but a picture can start again at once" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-warm-fail")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 1000, draw: stand_in(root, "exec cat")? }
+        defer dispose(move s)
+        let client = http.ConnId { slot: 1, gen: 1 }
+        s.draw_hint = true
+        warm_tick(mut s)
+        s.now += 1
+        ask_drawing(mut s, "{}", false, client)?
+        renderer_tick(mut s, b"")
+        s.now += SILENT_MS - 1
+        renderer_tick(mut s, b"")
+        assert s.renderers.len() == 1 && s.drawings[0].tries == 0 && s.codes.len() == 1
+        assert s.draw_warm_after == s.now + WARM_PAUSE_MS && s.outbox.is_empty()
+        end_renderer(mut s)
+        drawing_disconnected(mut s, client)
+        s.now += WARM_PAUSE_MS - 1
+        s.draw_hint = true
+        warm_tick(mut s)
+        assert s.renderers.is_empty() && s.codes.is_empty()
+        s.now += 1
+        s.draw_hint = true
+        warm_tick(mut s)
+        assert s.renderers.len() == 1
+        // A hint arriving as a ready process retires starts a replacement on this turn.
+        let old = s.renderers[0].key.clone()
+        attach_renderer(mut s, old, client)?
+        s.renderers[0].gone = true
+        s.draw_hint = true
+        warm_tick(mut s)
+        assert s.renderers.len() == 1 && s.renderers[0].key != old
+    }
+}
+
+test "desma gives one process the drawings in order, tries twice, and ends it when nobody asks" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-draw")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 1000, draw: stand_in(root, "echo started >&2; exec cat")? }
+        defer dispose(move s)
+        let first = http.ConnId { slot: 1, gen: 1 }
+        let second = http.ConnId { slot: 2, gen: 1 }
+        let page = http.ConnId { slot: 3, gen: 1 }
+        // Nothing runs until a drawing is asked for. The first tick starts the process and gives it one way in.
+        renderer_tick(mut s, b"")
+        assert s.renderers.is_empty()
+        ask_drawing(mut s, "{\"job\":1}", false, first)?
+        ask_drawing(mut s, "{\"job\":2}", true, second)?
+        renderer_tick(mut s, b"")
+        assert s.renderers.len() == 1 && s.codes.len() == 1 && !idle(s)
+        let key = s.renderers[0].key.clone()
+        // Only the page with its key gets the requests, and only one page.
+        assert (try attach_renderer(mut s, "0".repeat(32), page)).is_err()
+        attach_renderer(mut s, key, page)?
+        assert (try attach_renderer(mut s, key, second)).is_err()
+        renderer_tick(mut s, b"")
+        let one = s.drawings[0].id.clone()
+        let two = s.drawings[1].id.clone()
+        assert sent_to(s, page).contains(one) && !sent_to(s, page).contains(two)
+        assert drawing_text(s, one)? == "{\"job\":1}"
+        answer_drawing(mut s, one, "application/x-desma-drawing", b"{\"type\":\"image/png\",\"facts\":[\"a\"]}\nPNG", b"")?
+        assert sent_to(s, first).contains("\"facts\"") && sent_to(s, first).ends_with("PNG")
+        renderer_tick(mut s, b"")
+        assert sent_to(s, page).contains(two)
+        // A page that says it is at work keeps its time. One that stays silent is ended, and the request tried once more.
+        s.now += SILENT_MS - 1
+        drawing_beat(mut s)
+        s.now += SILENT_MS - 1
+        renderer_tick(mut s, b"")
+        assert s.renderers.len() == 1 && s.renderers[0].key == key
+        s.now += 1
+        renderer_tick(mut s, b"")
+        assert s.renderers.len() == 1 && s.renderers[0].key != key && s.drawings[0].tries == 1
+        attach_renderer(mut s, s.renderers[0].key.clone(), page)?
+        renderer_tick(mut s, b"")
+        // This one asked for the picture alone.
+        answer_drawing(mut s, two, "application/x-desma-drawing", b"{\"type\":\"image/png\",\"facts\":[]}\nPNG", b"")?
+        assert !sent_to(s, second).contains("facts") && sent_to(s, second).contains("image/png") && sent_to(s, second).ends_with("PNG")
+        let late: Option<()> = try answer_drawing(mut s, two, "text/plain", b"late", b"")
+        assert late.is_none()
+        // It stays for two minutes after the last answer.
+        s.now += RENDERER_IDLE_MS - 1
+        renderer_tick(mut s, b"")
+        assert s.renderers.len() == 1
+        s.now += 1
+        renderer_tick(mut s, b"")
+        assert s.renderers.is_empty()
+        // Someone who stops waiting takes the request along.
+        ask_drawing(mut s, "{}", false, first)?
+        drawing_disconnected(mut s, first)
+        assert s.drawings.is_empty()
+        // A canceled active draw retires its process. Work queued behind it keeps its place and its retries.
+        ask_drawing(mut s, "{\"active\":true}", false, first)?
+        ask_drawing(mut s, "{\"next\":true}", false, second)?
+        renderer_tick(mut s, b"")
+        let retired = s.renderers[0].key.clone()
+        attach_renderer(mut s, retired.clone(), page)?
+        renderer_tick(mut s, b"")
+        drawing_disconnected(mut s, first)
+        assert s.drawings.len() == 1 && s.drawings[0].requester == second && s.renderers[0].gone
+        renderer_tick(mut s, b"")
+        assert s.renderers[0].key != retired && s.drawings[0].tries == 0
+    }
+}
+
+test "desma says in one sentence why a picture could not be drawn" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-draw")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 1000, draw: stand_in(root, "echo 'Pictures need a screen.' >&2; exit 1")? }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        // The process ends by itself, twice. Its last line is the reason.
+        ask_drawing(mut s, "{}", false, conn)?
+        for _ in 0..500u64 {
+            if s.drawings.is_empty() { break }
+            renderer_tick(mut s, b"")
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert sent_to(s, conn).contains("HTTP/1.1 503") && sent_to(s, conn).contains("Pictures need a screen.")
+        assert s.renderers.is_empty()
+        // One that says nothing in time, twice.
+        s.outbox.clear()
+        s.draw = stand_in(root, "exec cat")?
+        ask_drawing(mut s, "{}", false, conn)?
+        for _ in 0..3u64 {
+            renderer_tick(mut s, b"")
+            s.now += SILENT_MS
+        }
+        assert sent_to(s, conn).contains("HTTP/1.1 503") && sent_to(s, conn).contains("two tries")
+        // One that is not there at all.
+        s.outbox.clear()
+        s.draw = "$root/none"
+        ask_drawing(mut s, "{}", false, conn)?
+        renderer_tick(mut s, b"")
+        assert sent_to(s, conn).contains("HTTP/1.1 503") && s.drawings.is_empty()
+    }
+}
+
+// Let the searches go on until all of them have ended.
+priv fn settle(mut s: Server) needs { std.sys.Process, std.sys.Random, std.sys.Clock } {
+    for _ in 0..1000u64 {
+        if s.finders.is_empty() { return }
+        finders_tick(mut s, b"")
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// The JSON that a held request got in the end.
+priv fn body_to(s: Server, conn: http.ConnId) -> str {
+    let text = sent_to(s, conn)
+    text[(text.find("\r\n\r\n") ?? text.len() - 4) + 4..text.len()].clone()
+}
+
+test "desma gives each search of the page a process of its own and passes on what it says" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-find")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        // It writes down what it was given. Its answer is far larger than a pipe.
+        let find = stand_in(root, "printf '%s\\n' \"$$@\" > words; cat > errand; printf '{\"status\":200,\"answer\":{\"photos\":[],\"sheet\":\"'; head -c 3000000 /dev/zero | tr '\\0' a; echo '\"}}'")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, find }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        start_search(mut s, std.json.Cursor.new(b"{\"words\":\" --count  9; $(touch oops) \",\"sheet\":true,\"min\":1200,\"shape\":\"tall\"}"), conn)?
+        assert !idle(s) && s.outbox.is_empty()
+        settle(mut s)
+        assert idle(s) && s.outbox.len() == 1 && s.outbox[0].finish
+        assert sent_to(s, conn).starts_with("HTTP/1.1 200") && body_to(s, conn).len() == 3000024 && body_to(s, conn).ends_with("aaa\"}")
+        // The words are one argument behind "--", and no shell has read them.
+        assert std.sys.Fs.read_text("$root/words")? == "find\n--\n--count 9; $(touch oops)\n" && !std.sys.Fs.exists("$root/oops")?
+        // Folder, address and token come on its input, so it asks the environment for none of them.
+        let errand = std.json.decode<Errand>(std.sys.Fs.read_text("$root/errand")?)?
+        assert errand.job == "search" && errand.root == root && errand.server.url == "http://127.0.0.1:4187" && errand.server.token == TOKEN
+        assert errand.count == 6 && errand.min == 1200 && errand.shape == "tall" && errand.sheet && errand.pick.is_none()
+        // A refusal keeps its status and its sentence.
+        s.outbox.clear()
+        s.find = stand_in(root, "echo '{\"status\":404,\"error\":\"No open picture was found.\"}'")?
+        start_search(mut s, std.json.Cursor.new(b"{\"words\":\"pier\"}"), conn)?
+        settle(mut s)
+        assert sent_to(s, conn).starts_with("HTTP/1.1 404") && body_to(s, conn) == "{\"error\":\"No open picture was found.\"}"
+        // One that says nothing, or stops halfway, or talks nonsense.
+        for said in ["exit 1", "echo oh >&2; exit 3", "printf '{\"status\":200,\"answer\":{\"photos\":['", "echo hello", "echo '{\"status\":7,\"error\":\"x\"}'"] {
+            s.outbox.clear()
+            s.find = stand_in(root, said)?
+            start_search(mut s, std.json.Cursor.new(b"{\"words\":\"pier\"}"), conn)?
+            settle(mut s)
+            assert sent_to(s, conn).starts_with("HTTP/1.1 502") && body_to(s, conn) == "{\"error\":\"The search broke off without an answer. Try it again.\"}"
+        }
+        // One that is not there at all.
+        s.find = "$root/none"
+        let why = try { start_search(mut s, std.json.Cursor.new(b"{\"words\":\"pier\"}"), conn)?; "" } catch { Refused { status, message } => "$status $message" }
+        assert why.starts_with("503 The program that searches could not be started.") && s.finders.is_empty()
+    }
+}
+
+// Whether the process whose number is in a file still runs. The file may not be there yet.
+priv fn runs(path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..500u64 {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.read_text(path)?.ends_with("\n") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let args: Vec<str> = ["-0", std.sys.Fs.read_text(path)?.trim().clone()]
+    std.sys.run_bytes(std.sys.Command { program: "/bin/kill", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000 }, 4096)?.status == .Code { code: 0 }
+}
+
+test "desma ends a search with everything it started when nobody waits or nothing comes" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-find")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let slow = stand_in(root, "sleep 300 & echo $$! > started; wait")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, find: slow.clone() }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        let words = std.json.Cursor.new(b"{\"words\":\"pier\"}")
+        start_search(mut s, words, conn)?
+        finders_tick(mut s, b"")
+        assert runs("$root/started")?
+        // Another caller who leaves changes nothing. This one takes its search along, and nothing is sent to it.
+        finder_disconnected(mut s, http.ConnId { slot: 1, gen: 2 })
+        finders_tick(mut s, b"")
+        assert s.finders.len() == 1
+        finder_disconnected(mut s, conn)
+        finders_tick(mut s, b"")
+        assert s.finders.is_empty() && s.outbox.is_empty() && !runs("$root/started")?
+        std.sys.Fs.remove("$root/started")?
+        // One that has been silent for a minute is over.
+        start_search(mut s, words, conn)?
+        assert runs("$root/started")?
+        s.now += FINDER_SILENT_MS - 1
+        finders_tick(mut s, b"")
+        assert s.finders.len() == 1 && FINDER_SILENT_MS == 60000
+        s.now += 1
+        finders_tick(mut s, b"")
+        assert s.finders.is_empty() && !runs("$root/started")? && sent_to(s, conn).starts_with("HTTP/1.1 504") && body_to(s, conn) == "{\"error\":\"The search did not end in time. Try it again.\"}"
+        std.sys.Fs.remove("$root/started")?
+        {
+            // Four at once. A fifth has to wait until one of them has ended.
+            let full = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, find: slow }
+            defer dispose(move full)
+            for n in 0..4u32 { start_search(mut full, words, http.ConnId { slot: n, gen: 1 })? }
+            let why = try { start_search(mut full, words, http.ConnId { slot: 9, gen: 1 })?; "" } catch { Refused { status, message } => "$status $message" }
+            assert why == "429 4 searches are running already. Wait for one of them." && full.finders.len() == 4
+            finder_disconnected(mut full, http.ConnId { slot: 2, gen: 1 })
+            start_search(mut full, words, http.ConnId { slot: 9, gen: 1 })?
+            assert runs("$root/started")?
+        }
+        // The server has stopped and taken all of them along.
+        assert !runs("$root/started")?
+    }
+}
+
+test "desma remembers what it listed, so that the page can keep a picture without its address" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-find")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        // The archive gave no size for the second, only its proportions.
+        let found = std.json.encode([Candidate { thumb: "https://a.test/small/One", ..photo("One") }, Candidate { w: 0, h: 0, ratio: 1.79, ..photo("Two") }].to_vec())
+        std.sys.Fs.write("$root/found", std.bytes.of_str("{\"status\":200,\"answer\":{\"photos\":$found,\"notes\":[\"A note.\"]}}\n"))?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 1000, find: stand_in(root, "cat > errand; cat found")? }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        // Nothing was listed yet.
+        let early = try { start_keep(mut s, "0", conn)?; "" } catch { Refused { status, message } => "$status $message" }
+        assert early == "404 Search again, then pick the picture."
+        start_search(mut s, std.json.Cursor.new(b"{\"words\":\"pier\",\"list\":true,\"sheet\":true,\"min\":1500,\"shape\":\"wide\"}"), conn)?
+        settle(mut s)
+        let asked = std.json.decode<Errand>(std.sys.Fs.read_text("$root/errand")?)?
+        assert asked.job == "list" && asked.count == 30 && !asked.sheet
+        let answer = body_to(s, conn)
+        let id = s.lists[0].id.clone()
+        let credit = "\"author\":\"An Author\",\"licence\":\"CC BY 4.0\",\"licenceUrl\":\"https://creativecommons.org/licenses/by/4.0/\",\"page\":\"https://a.test/credit\",\"archive\":\"Wikimedia Commons\""
+        assert answer == "{\"photos\":[{\"id\":\"$id-0\",\"thumb\":\"https://a.test/small/One\",\"w\":2000,\"h\":1000,\"ratio\":2.0,\"title\":\"One\",$credit},{\"id\":\"$id-1\",\"thumb\":\"\",\"w\":0,\"h\":0,\"ratio\":1.79,\"title\":\"Two\",$credit}],\"notes\":[\"A note.\"],\"problem\":\"\"}"
+        // Keeping one sends its file and the measure of the list to the process, and passes on the stored picture.
+        s.find = stand_in(root, "cat > errand; echo '{\"status\":200,\"answer\":{\"src\":\"/pictures/x.jpg\"}}'")?
+        s.outbox.clear()
+        start_keep(mut s, "$id-1", conn)?
+        settle(mut s)
+        let kept = std.json.decode<Errand>(std.sys.Fs.read_text("$root/errand")?)?
+        assert kept.job == "keep" && kept.min == 1500 && kept.shape == "wide" && kept.root == root && kept.pick is .Some(pick) && pick.address == photo("Two").address && pick.w == 0 && pick.ratio == 1.79
+        assert body_to(s, conn) == "{\"src\":\"/pictures/x.jpg\"}"
+        // It can be kept again, but only while its list is one of the last eight.
+        s.find = stand_in(root, "cat found")?
+        for n in 0..KEPT_LISTS {
+            if n == KEPT_LISTS - 1 { start_keep(mut s, "$id-0", conn)? }
+            start_search(mut s, std.json.Cursor.new(b"{\"words\":\"pier\",\"list\":true}"), conn)?
+            settle(mut s)
+        }
+        for wrong in ["$id-0", "${s.lists[0].id}-2", "${s.lists[0].id}", "https://a.test/One.jpg", ""] {
+            let why = try { start_keep(mut s, wrong, conn)?; "" } catch { Refused { status, message } => "$status $message" }
+            assert why == "404 Search again, then pick the picture."
+        }
+        // One that breaks off is told apart from a search.
+        s.find = stand_in(root, "exit 1")?
+        s.outbox.clear()
+        start_keep(mut s, "${s.lists[0].id}-0", conn)?
+        settle(mut s)
+        assert sent_to(s, conn).starts_with("HTTP/1.1 502") && body_to(s, conn).contains("Pick it again.")
+    }
+}
+
+test "desma checks a search like the photos tool, and gives the credits of a design" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-credits")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, find: "$root/none" })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            for (body, says) in [("{}", "Give words as text."), ("{\"words\":\" \"}", "Give words as text."), ("[]", "Give words as text."), ("", "Give words as text."),
+                ("{\"words\":\"a\",\"count\":0}", "Give count as a number from 1 to 12."), ("{\"words\":\"a\",\"count\":13}", "Give count as a number from 1 to 12."),
+                ("{\"words\":\"a\",\"count\":31,\"list\":true}", "Give count as a number from 1 to 30."), ("{\"words\":\"a\",\"min\":0}", "Give min as a whole number of pixels."),
+                ("{\"words\":\"a\",\"shape\":\"round\"}", "Give shape as wide, tall or square."), ("{\"words\":\"a\",\"sheet\":1}", "Give sheet as true or false."),
+                ("{\"words\":\"${"a".repeat(2001)}\"}", "Give no more than 2000 bytes of words.")] {
+                let refused = call(request(.Post, "/api/photos").body_json(body))
+                assert refused.status == 400 && refused.body_text()? == "{\"error\":${quoted(says)}}"
+            }
+            assert call(request(.Get, "/api/photos")).status == 405 && call(request(.Get, "/api/photos/keep")).status == 405
+            assert call(request(.Post, "/api/photos/keep").body_json("{}")).status == 400 && call(request(.Post, "/api/photos/keep").body_json("{\"id\":\"a\"}")).status == 404
+            let made = call(request(.Post, "/api/designs").body_json("{\"name\":\"Credits\"}"))
+            let at = "/api/designs/${std.json.Cursor.new(made.body).field("id")?.as_str()?}"
+            assert call(request(.Get, "$at/credits")).body_text()? == "{\"credits\":[]}"
+            let (one, two, own) = (stored_photo(1), stored_photo(2), stored_photo(3))
+            for item in [one.clone(), two.clone()] { keep_credit(root, item)? }
+            // The first picture is used twice, and one is the person's own.
+            let ops: Vec<str> = []
+            for src in [two.src.clone(), own.src.clone(), one.src.clone(), two.src.clone()] { ops.push("{\"op\":\"add\",\"page\":\"page-1\",\"el\":{\"kind\":\"image\",\"x\":0,\"y\":0,\"w\":9,\"h\":9,\"p\":{\"src\":\"$src\"}}}") }
+            assert call(request(.Post, "$at/agent").body_json("{\"ops\":[${std.text.join(ops, ",")}]}")).status == 200
+            let credits = std.bytes.of_str(call(request(.Get, "$at/credits")).body_text()?)
+            let list = std.json.Cursor.new(credits).field("credits")?
+            let first = list.index(0)?
+            assert first.field("src")?.as_str()? == two.src && first.field("author")?.as_str()? == "Ann <b>" && first.field("licenceUrl")?.as_str()? == two.licence_url
+            assert first.field("title")?.as_str()? == two.title && first.field("licence")?.as_str()? == "CC BY 4.0" && first.field("page")?.as_str()? == two.page && first.field("archive")?.as_str()? == COMMONS
+            assert first.field("line")?.as_str()? == "\"Photo \"2\"\" by Ann <b>, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), Wikimedia Commons: https://a.test/2"
+            assert list.index(1)?.field("src")?.as_str()? == one.src && !(try list.index(2)).is_ok()
+            assert call(request(.Post, "$at/credits")).status == 405 && call(request(.Get, "/api/designs/none/credits")).status == 404
+            durable("$root/credits.json", b"{")?
+            let damaged = call(request(.Get, "$at/credits"))
+            assert damaged.status == 500 && damaged.body_text()?.contains("credits.json in the state folder is damaged.")
+        }
+    }
+}
+
+// Let the cuts go on until all of them are answered.
+priv fn cut_all(mut s: Server) needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } {
+    for _ in 0..1000u64 {
+        if s.cuts.is_empty() && s.cutters.is_empty() { return }
+        cuts_tick(mut s, b"")
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv const CUT_FROM: str = "0123456789abcdef0123456789abcdef.png"
+
+// A program in place of desma cut-out-worker. It writes down each call, and its results differ by `mark`, two hexadecimal digits.
+priv fn cuts_like(mark: str) -> str {
+    "echo \"$$*\" >> asked; echo made > \"$$3\"; printf '1,2,30,40\\nfrom 50,60\\nsize 30,40\\nsubjects 2\\nsha256 ${mark.repeat(32)}\\n'"
+}
+
+priv fn cut_input(src: str, rest: str) -> Vec<u8> { std.bytes.of_str("{\"src\":\"/pictures/$src\"$rest}") }
+
+test "desma cuts a picture out in a process of its own, once, and keeps the answer and the credit" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-cut")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        std.sys.Fs.write("$root/pictures/$CUT_FROM", b"source")?
+        let source = Photo { src: "/pictures/$CUT_FROM", ..stored_photo(1) }
+        keep_credit(root, source)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, cutter: stand_in(root, cuts_like("ab"))? }
+        defer dispose(move s)
+        let (one, two) = (http.ConnId { slot: 1, gen: 1 }, http.ConnId { slot: 2, gen: 1 })
+        let whole = cut_input(CUT_FROM, "")
+        let answer = "{\"src\":\"/pictures/${"ab".repeat(16)}.png\",\"w\":30,\"h\":40,\"crop\":{\"x\":1,\"y\":2,\"w\":30,\"h\":40},\"from\":{\"w\":50,\"h\":60},\"subjects\":2}"
+        // Two windows ask for the same at once. One process works for both.
+        assert start_cut(mut s, std.json.Cursor.new(whole), one)?.is_none() && start_cut(mut s, std.json.Cursor.new(whole), two)?.is_none()
+        assert s.cuts.len() == 1 && s.cutters.is_empty() && !idle(s)
+        cut_all(mut s)
+        assert idle(s) && body_to(s, one) == answer && body_to(s, two) == answer && sent_to(s, one).starts_with("HTTP/1.1 200")
+        assert std.sys.Fs.read_text("$root/asked")? == "cut-out-worker pictures/$CUT_FROM cuts/making.png\n"
+        assert std.sys.Fs.read_text("$root/pictures/${"ab".repeat(16)}.png")? == "made\n" && !std.sys.Fs.exists("$root/cuts/making.png")?
+        let credits = kept_credits(root)?
+        assert credits.len() == 2 && credits[1].src == "/pictures/${"ab".repeat(16)}.png" && credits[1].json == credits[0].json
+        // The same again is answered at once, even by a server that has just started, and brings back a credit that was lost.
+        std.sys.Fs.remove("$root/credits.json")?
+        keep_credit(root, source)?
+        s.cutter = "$root/none"
+        assert start_cut(mut s, std.json.Cursor.new(whole), one)? is .Some(again) && again.status == 200 && s.cuts.is_empty()
+        assert kept_credits(root)?.len() == 2
+        // A point is another cut, and both ways to give it are the same one.
+        s.cutter = stand_in(root, cuts_like("cd"))?
+        assert start_cut(mut s, std.json.Cursor.new(cut_input(CUT_FROM, ",\"at\":[0.25,0.5]")), one)?.is_none()
+        cut_all(mut s)
+        assert std.sys.Fs.read_text("$root/asked")?.ends_with("cuts/making.png 0.25,0.5\n") && std.sys.Fs.exists("$root/pictures/${"cd".repeat(16)}.png")?
+        assert start_cut(mut s, std.json.Cursor.new(cut_input(CUT_FROM, ",\"at\":\"0.250001,.5\"")), one)?.is_some()
+        // A result that is no longer there is made again.
+        std.sys.Fs.remove("$root/pictures/${"ab".repeat(16)}.png")?
+        s.cutter = stand_in(root, cuts_like("ab"))?
+        assert start_cut(mut s, std.json.Cursor.new(whole), one)?.is_none()
+        cut_all(mut s)
+        assert std.sys.Fs.exists("$root/pictures/${"ab".repeat(16)}.png")?
+    }
+}
+
+test "desma passes on why nothing was cut out, and stores nothing then" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-cut")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        std.sys.Fs.write("$root/pictures/$CUT_FROM", b"source")?
+        std.sys.Fs.write("$root/pictures/${"0".repeat(32)}.svg", b"<svg/>")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000 }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        let broke = "The cut-out broke off without a result. Try it again."
+        for (program, status, says) in [("echo 'No subject here.' >&2; exit 2", "422", "No subject here."), ("echo 'macOS is too old.' >&2; exit 1", "503", "macOS is too old."),
+            ("exit 1", "502", broke.clone()), ("kill -9 $$$$", "502", broke.clone()), ("echo made > \"$$3\"; kill -9 $$$$", "502", broke.clone()), ("echo hello", "502", broke.clone()), (cuts_like("zz"), "502", broke.clone()),
+            ("printf '1,2,3,4\\nfrom 5,6\\nsize 3,4\\nsubjects 1\\nsha256 ${"ab".repeat(32)}\\n'", "502", broke.clone())] {
+            s.outbox.clear()
+            s.cutter = stand_in(root, program)?
+            assert start_cut(mut s, std.json.Cursor.new(cut_input(CUT_FROM, "")), conn)?.is_none()
+            cut_all(mut s)
+            assert sent_to(s, conn).starts_with("HTTP/1.1 $status") && body_to(s, conn) == "{\"error\":${quoted(says)}}"
+            assert std.sys.Fs.list("$root/cuts")?.is_empty() && std.sys.Fs.list("$root/pictures")?.len() == 2
+        }
+        // One that is not there at all.
+        s.outbox.clear()
+        s.cutter = "$root/none"
+        let _ = start_cut(mut s, std.json.Cursor.new(cut_input(CUT_FROM, "")), conn)?
+        cut_all(mut s)
+        assert sent_to(s, conn).starts_with("HTTP/1.1 503") && s.cuts.is_empty()
+        // What is refused before any process starts.
+        let point = "Give at as two numbers from 0 to 1, across and down."
+        for (body, says) in [("{}", "400 "), ("{\"src\":\"https://example.com/a.png\"}", "400 Give the src of a picture that is stored here"), ("{\"src\":\"/pictures/../credits.json\"}", "400 Give the src"),
+            ("{\"src\":\"/files/$CUT_FROM\"}", "400 Give the src"), ("{\"src\":\"/pictures/${"0".repeat(32)}.svg\"}", "415 $NO_BACKGROUND"), ("{\"src\":\"/pictures/${"1".repeat(32)}.png\"}", "404 That picture is missing."),
+            ("{\"src\":\"/pictures/$CUT_FROM\",\"at\":[1.5,0]}", "400 $point"), ("{\"src\":\"/pictures/$CUT_FROM\",\"at\":[-1,0]}", "400 $point"), ("{\"src\":\"/pictures/$CUT_FROM\",\"at\":[0.5]}", "400 ")] {
+            let why = try { let _ = start_cut(mut s, std.json.Cursor.new(std.bytes.of_str(body)), conn)?; "" } catch { Refused { status, message } => "$status $message", _ => ? }
+            assert why.starts_with(says) && s.cuts.is_empty()
+        }
+        // Damaged credits are told before any work.
+        std.sys.Fs.write("$root/credits.json", b"{")?
+        let why = try { let _ = start_cut(mut s, std.json.Cursor.new(cut_input(CUT_FROM, "")), conn)?; "" } catch { Refused { status, message } => "$status $message", _ => ? }
+        assert why.starts_with("500 ") && why.contains("damaged")
+    }
+}
+
+test "desma runs one cut at a time and ends it when the time is up, nobody waits, or the server stops" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-cut")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        for n in 1..5u64 { std.sys.Fs.write("$root/pictures/${"$n".repeat(32)}.png", b"source")? }
+        let slow = stand_in(root, "echo \"$$2\" >> asked; sleep 300 & echo $$! > started; wait")?
+        let ask = [cut_input("${"1".repeat(32)}.png", ""), cut_input("${"2".repeat(32)}.png", ""), cut_input("${"3".repeat(32)}.png", "")].to_vec()
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, cutter: slow.clone() }
+        defer dispose(move s)
+        for n in 0..3u32 { assert start_cut(mut s, std.json.Cursor.new(ask[n.to_u64()]), http.ConnId { slot: n, gen: 1 })?.is_none() }
+        cuts_tick(mut s, b"")
+        assert runs("$root/started")? && s.cuts.len() == 3 && s.cutters.len() == 1
+        // One in the line leaves, and the one at work stays.
+        cut_disconnected(mut s, http.ConnId { slot: 1, gen: 1 })
+        cuts_tick(mut s, b"")
+        assert s.cuts.len() == 2 && runs("$root/started")?
+        s.now += CUT_MS - 1
+        cuts_tick(mut s, b"")
+        assert s.outbox.is_empty() && CUT_MS == 60000
+        std.sys.Fs.rename("$root/started", "$root/first")?
+        s.now += 1
+        cuts_tick(mut s, b"")
+        assert !runs("$root/first")? && sent_to(s, http.ConnId { slot: 0, gen: 1 }).starts_with("HTTP/1.1 504")
+        // The next one has begun by then. Its only caller leaves and takes it along.
+        assert runs("$root/started")? && s.cutters.len() == 1
+        cut_disconnected(mut s, http.ConnId { slot: 2, gen: 1 })
+        cuts_tick(mut s, b"")
+        assert s.cutters.is_empty() && s.cuts.is_empty() && s.outbox.len() == 1 && !runs("$root/started")?
+        assert std.sys.Fs.read_text("$root/asked")? == "pictures/${"1".repeat(32)}.png\npictures/${"3".repeat(32)}.png\n"
+        std.sys.Fs.remove("$root/started")?
+        {
+            let last = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, cutter: slow }
+            defer dispose(move last)
+            assert start_cut(mut last, std.json.Cursor.new(ask[0]), http.ConnId { slot: 1, gen: 1 })?.is_none()
+            cuts_tick(mut last, b"")
+            assert runs("$root/started")?
+            // The line has an end.
+            for n in 1..MAX_CUTS { last.cuts.push(Cut { name: "x$n", file: "x", at: "", waiting: [] }) }
+            let why = try { let _ = start_cut(mut last, std.json.Cursor.new(ask[1]), http.ConnId { slot: 2, gen: 1 })?; "" } catch { Refused { status, message } => "$status $message", _ => ? }
+            assert why.starts_with("429 ")
+        }
+        // The server has stopped and taken the process along.
+        assert !runs("$root/started")?
+    }
+}
+
+test "desma holds the answer of a cut while another desma writes the credits" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-cut")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        std.sys.Fs.write("$root/pictures/$CUT_FROM", b"source")?
+        keep_credit(root, Photo { src: "/pictures/$CUT_FROM", ..stored_photo(1) })?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, cutter: stand_in(root, cuts_like("ab"))? }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        let input = cut_input(CUT_FROM, "")
+        assert start_cut(mut s, std.json.Cursor.new(input), conn)?.is_none()
+        std.sys.Fs.with_lock("$root/credits.lock", .ExclusiveNonBlocking) {
+            for _ in 0..1000u64 {
+                cuts_tick(mut s, b"")
+                if s.cutters.is_empty() { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert s.cuts.len() == 1 && s.outbox.is_empty()
+            // It does not wait for ever, and the work is not lost.
+            s.now += 5000
+            cuts_tick(mut s, b"")
+            assert s.cuts.is_empty() && sent_to(s, conn).starts_with("HTTP/1.1 503")
+            s.outbox.clear()
+            assert start_cut(mut s, std.json.Cursor.new(input), conn)?.is_none()
+            cuts_tick(mut s, b"")
+            assert s.cutters.is_empty() && s.outbox.is_empty()
+        }?
+        cuts_tick(mut s, b"")
+        assert sent_to(s, conn).starts_with("HTTP/1.1 200") && kept_credits(root)?.len() == 2 && std.sys.Fs.read_text("$root/asked")?.split("\n").len() == 2
+    }
+}
+
+test "desma checks what is to be drawn, and takes steps back only from whoever made them" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-steps")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let made = call(request(.Post, "/api/designs").body_json("{\"name\":\"Steps\"}"))
+            let id = std.json.Cursor.new(made.body).field("id")?.as_str()?
+            let at = "/api/designs/$id"
+            for body in ["{}", "{\"page\":\"p\",\"width\":0}", "{\"page\":\"p\",\"crop\":[1,2,3]}", "{\"page\":\"p\",\"crop\":[0,0,0,5]}", "{\"do\":\"export\",\"type\":\"gif\"}",
+                "{\"do\":\"export\",\"type\":\"png\",\"scale\":0}", "{\"do\":\"other\",\"page\":\"p\"}"] {
+                assert call(request(.Post, "$at/draw").body_json(body)).status == 400
+            }
+            assert call(request(.Post, "/api/picture").body_json("{\"page\":{\"id\":\"p\"}}")).status == 400
+            // An agent's own last step goes back and comes again. The person's stays unless someone insists.
+            let step = "{\"ops\":[{\"op\":\"page.set\",\"id\":\"page-1\",\"set\":{\"bg\":\"#112233\"}}],\"page\":null,\"label\":\"Blue\",\"agent\":\"Codex\"}"
+            assert call(request(.Post, "$at/agent").body_json(step)).status == 200
+            let other = call(request(.Post, "$at/step").body_json("{\"back\":true}"))
+            assert other.status == 409 && other.body_text()?.contains("is by Codex")
+            assert call(request(.Post, "$at/step").body_json("{\"back\":true,\"agent\":\"Codex\"}")).body_text()? == "{\"n\":1,\"who\":\"Codex\",\"label\":\"Blue\"}"
+            assert call(request(.Get, "$at/history")).body_text()?.contains("\"undone\":true")
+            assert call(request(.Post, "$at/step").body_json("{\"back\":true,\"agent\":\"Codex\"}")).status == 409
+            assert call(request(.Post, "$at/step").body_json("{\"back\":false}")).status == 200
+            assert call(request(.Post, "$at/rename").body_json("{\"name\":\"Mine\"}")).status == 204
+            let mine = call(request(.Post, "$at/step").body_json("{\"back\":true}"))
+            assert mine.status == 409 && mine.body_text()?.contains("is by the person")
+            assert call(request(.Post, "$at/step").body_json("{\"back\":true,\"any\":true}")).status == 200
+            // A link leads to the page of a design or a brand, and nowhere a request could name.
+            let linked = call(request(.Post, "/api/link").body_json("{\"design\":\"$id\"}")).body_text()?
+            let code = linked[(linked.find("code=") ?? 0) + 5..linked.len() - 2]
+            let landed = call(http.TestReq.get("/enter?code=$code").host(HOST))
+            assert (landed.header("Location") ?? "").ends_with("/edit?design=$id")
+            assert call(request(.Post, "/api/link").body_json("{\"design\":\"template--a\"}")).status != 200
+            assert call(request(.Post, "/api/link").body_json("{\"design\":\"https://example.org\"}")).status == 404
+        }
+    }
+}
+
+test "desma keeps the newer server, whichever file it came from" {
+    assert newer("0.10.0", "0.9.9") && newer("1.0.0", "0.99.99") && newer("0.3.1", "0.3.0")
+    assert !newer("0.3.0", "0.3.0") && !newer("0.2.9", "0.3.0") && !newer("", "0.3.0")
+    assert file_kind("/a/b.PNG") == "png" && file_kind("a.jpeg") == "jpg" && file_kind("brand.folder/out") == "" && file_kind("folder") == ""
+}
+
+test "desma idle policy waits for active windows and requests" {
+    provide { std.sys.Host, Native } {
+        let s = Server { root: "", web: "", port: 4187, token: TOKEN, now: 900000 }
+        defer dispose(move s)
+        assert idle(s)
+        s.stay = true
+        assert !idle(s)
+        s.stay = false
+        s.last_request = 1
+        assert !idle(s)
+        s.now += 1
+        assert idle(s)
+        assert arguments(["find", "--", "--b"]) is .Some(hidden) && hidden.operands == ["--b"] && !HELP.contains("desma find")
+        attach(mut s, "here", "first", http.ConnId { slot: 0, gen: 1 })
+        assert !idle(s)
+    }
+}
+
+// What the first step of a line answers. A tool call shows as the tool and its arguments.
+priv fn mcp_answer(mut agent: str, line: str) -> str {
+    let (steps, _) = mcp_steps(mut agent, std.bytes.of_str(line))
+    if steps.is_empty() { return "" }
+    if steps[0].call is .Some(call) { return "${call.id} ${call.tool} ${call.input}" }
+    steps[0].answer.clone()
+}
+
+test "desma signs a step with --as, then with DESMA_AGENT, and refuses a name the history cannot show" {
+    provide { std.sys.Env.Empty } { assert signed("")? == "" && signed("Codex")? == "Codex" }
+    provide { std.sys.Env.Empty, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("DESMA_AGENT", "Cursor")?) } {
+        assert signed("")? == "Cursor" && signed("Codex")? == "Codex"
+        for name in ["é".repeat(41), "a\nb", "  "] {
+            let refused: Option<str> = try signed(name)
+            assert refused.is_none()
+        }
+    }
+}
+
+test "desma mcp answers the protocol's own messages" {
+    let agent = ""
+    // The client's version is kept when this server knows it.
+    for (asked, answered) in [("2024-11-05", "2024-11-05"), ("2025-03-26", "2025-03-26"), ("2025-06-18", "2025-06-18"), ("2025-11-25", "2025-11-25"), ("2030-01-01", "2025-11-25"), ("1.0", "2025-11-25")] {
+        let reply = std.bytes.of_str(mcp_answer(mut agent, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$asked\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cursor-vscode\",\"title\":\"Cursor\"}}}"))
+        let value = std.json.Cursor.new(reply)
+        assert value.field("id")?.as_u64()? == 0 && value.field("jsonrpc")?.as_str()? == "2.0" && agent == "Cursor"
+        let result = value.field("result")?
+        assert result.field("protocolVersion")?.as_str()? == answered && raw(result.field("capabilities")?)? == "{\"tools\":{},\"prompts\":{}}"
+        assert raw(result.field("serverInfo")?)? == "{\"name\":\"desma\",\"title\":\"Desma\",\"version\":\"$VERSION\"}"
+        assert result.field("instructions")?.as_str()? == "Desma is an editor for posters, covers, slides and pictures. You and a person work on the same designs, and they see each change as it lands. guide lists the operations that apply takes, every kind of element with its controls, and how to write new ones."
+    }
+    assert mcp_answer(mut agent, " {\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"ping\"}\r") == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}"
+    for quiet in ["{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "{\"method\":\"anything\"}", "{\"id\":4,\"result\":{}}"] {
+        assert mcp_answer(mut agent, quiet) == ""
+    }
+    for (line, code) in [("{\"id\":1,\"method\":\"resources/list\"}", "-32601"), ("{\"id\":1,", "-32700"), ("{} {}", "-32700"), ("hello", "-32700"),
+        ("[]", "-32600"), ("7", "-32600"), ("{\"id\":1}", "-32600"), ("{\"id\":1,\"method\":7}", "-32600"),
+        ("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"delete\"}}", "-32602"), ("{\"id\":1,\"method\":\"tools/call\"}", "-32602")] {
+        assert mcp_answer(mut agent, line).contains("\"error\":{\"code\":$code,")
+    }
+    assert mcp_answer(mut agent, "{\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"apply\",\"arguments\":{\"design\":\"x\"}}}") == "9 apply {\"design\":\"x\"}"
+    assert mcp_answer(mut agent, "{\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"guide\"}}") == "9 guide {}"
+    let (steps, together) = mcp_steps(mut agent, b"[{\"id\":1,\"method\":\"ping\"},{\"method\":\"notifications/x\"},{\"id\":2,\"method\":\"ping\"}]")
+    assert together && steps.len() == 3 && steps[1].answer.is_empty() && steps[2].answer.contains("\"id\":2")
+}
+
+test "desma mcp lists each tool with a schema and marks the ones that only read" {
+    let agent = ""
+    let bytes = std.bytes.of_str(mcp_answer(mut agent, "{\"id\":1,\"method\":\"tools/list\"}"))
+    assert std.bytes.find_byte_opt(bytes, '\n').is_none()
+    let tools = std.json.Cursor.new(bytes).field("result")?.field("tools")?
+    let found = ""
+    while tools.next_elem()? is .Some(tool) {
+        let name = tool.field("name")?.as_str()?
+        let schema = tool.field("inputSchema")?
+        assert schema.field("type")?.as_str()? == "object" && schema.field("properties")?.kind()? == .Object && !tool.field("description")?.as_str()?.is_empty()
+        // Every argument a tool insists on is one it describes.
+        if schema.opt_field("required")? is .Some(list) {
+            while list.next_elem()? is .Some(item) { assert schema.field("properties")?.opt_field(item.as_str()?)?.is_some() }
+        }
+        let reads = tool.opt_field("annotations")? is .Some(notes) && notes.field("readOnlyHint")?.as_bool()?
+        found = "$found $name${if reads { "*" } else { "" }}"
+    }
+    assert found == " guide* list_designs* new_design show_design* apply picture* export undo manage list_comments* upload cut_out reply comment list_brands* use_brand templates photos credits*"
+    assert TOOLS.contains("Give \\\"none\\\" to stop.")
+    // Every agent reads all of this, so the newest entry has a limit.
+    let from = TOOLS.find("{\"name\":\"cut_out\"") ?? 0
+    assert (TOOLS[from..TOOLS.len()].find("{\"name\":\"reply\"") ?? 1000) < 400
+}
+
+// The text of a prompt as a client gets it.
+priv fn prompt_text(params: str) -> str fails { std.json.Bad } {
+    let agent = ""
+    let answer = std.bytes.of_str(mcp_answer(mut agent, "{\"id\":1,\"method\":\"prompts/get\",\"params\":$params}"))
+    let message = std.json.Cursor.new(answer).field("result")?.field("messages")?.index(0)?
+    if message.field("role")?.as_str()? != "user" { return "" }
+    message.field("content")?.field("text")?.as_str()?
+}
+
+test "desma mcp offers two prompts, and a way of working is told in a prompt alone" {
+    let agent = ""
+    let bytes = std.bytes.of_str(mcp_answer(mut agent, "{\"id\":1,\"method\":\"prompts/list\"}"))
+    assert std.bytes.find_byte_opt(bytes, '\n').is_none()
+    let prompts = std.json.Cursor.new(bytes).field("result")?.field("prompts")?
+    let found = ""
+    while prompts.next_elem()? is .Some(prompt) {
+        let argument = prompt.field("arguments")?.index(0)?
+        assert !argument.field("required")?.as_bool()? && !argument.field("description")?.as_str()?.is_empty()
+        found = "$found ${prompt.field("name")?.as_str()?}|${prompt.field("title")?.as_str()?}|${prompt.field("description")?.as_str()?}|${argument.field("name")?.as_str()?}"
+    }
+    assert found == " comments|Resolve my comments|Resolve the open comments on a design.|design brand|Make a brand|A whole brand from a sentence or a website.|brief ideas|Rough ideas first|Several rough ideas for a design, to choose from before any is finished.|brief"
+
+    let resolve = "Read the open comments on the design in Desma with list_comments, make each change, and reply to each one with what you did, with done set to true."
+    assert prompt_text("{\"name\":\"comments\"}")? == resolve && prompt_text("{\"name\":\"comments\",\"arguments\":{\"design\":\" \"}}")? == resolve
+    assert prompt_text("{\"name\":\"comments\",\"arguments\":{\"design\":\"kite-day\"}}")? == "$resolve The design is kite-day."
+    let ideas = prompt_text("{\"name\":\"ideas\",\"arguments\":{\"brief\":\"A \\\"kite day\\\" poster\"}}")?
+    assert ideas.contains("What to design: A \"kite day\" poster\n") && !ideas.contains("{brief}") && !ideas.contains("desma")
+    for tool in ["guide", "new_design", "apply", "picture"] { assert ideas.contains(tool) && TOOL_NAMES.any { name => name == tool } }
+    let whole = prompt_text("{\"name\":\"brand\",\"arguments\":{\"brief\":\"A bakery\"}}")?
+    assert whole.contains("What it is for: A bakery\n") && !whole.contains("{brief}") && !whole.contains("desma") && whole.split("\n").len() <= 25
+    for bare in ["{\"name\":\"ideas\"}", "{\"name\":\"ideas\",\"arguments\":{}}"] {
+        assert prompt_text(bare)?.contains("What to design: \n\nIf that is empty, use the design we were already talking about, or ask me what I want.")
+    }
+    for wrong in ["{\"name\":\"other\"}", "{}"] {
+        assert mcp_answer(mut agent, "{\"id\":1,\"method\":\"prompts/get\",\"params\":$wrong}").contains("\"code\":-32602")
+    }
+    // How to work is the person's choice, so the texts that every session reads stay out of it.
+    for text in [INSTRUCTIONS, TOOLS] { for word in ["rough", "several ideas", "first idea", "before you"] { assert !text.contains(word) } }
+}
+
+test "desma mcp signs work with the app's name" {
+    assert client_name("claude-ai", "") == "Claude" && client_name("claude-code", "Claude Code") == "Claude"
+    assert client_name("local-agent-mode-Desma", "") == "Claude"
+    assert client_name("cursor-vscode", "Cursor") == "Cursor" && client_name("some-client", " ") == "some-client"
+    assert client_name("", "") == "" && client_name("a\nb\u{85}c", "") == "a b c"
+    assert client_name("é".repeat(50), "") == "é".repeat(40) && agent_name(client_name("x".repeat(39).concat(" y"), ""))
+}
+
+test "desma command options and operation files report usage or data errors" {
+    assert arguments(["picture", "d", "p", "art.png", "--width", "1024", "--crop", "0,0,10.5,20"]) is .Some(looked) && looked.width == 1024 && looked.crop == "0,0,10.5,20"
+    assert arguments(["export", "d", "a.png", "--page", "p", "--scale", "2", "--clear"]) is .Some(saved) && saved.scale == 2.0 && saved.flag && saved.page == "p"
+    assert arguments(["undo", "d", "--any", "--as", "Codex"]) is .Some(back) && back.flag && back.agent == "Codex"
+    assert arguments(["comment", "d", "p", "Text", "--at", "10,-20", "--as", "Codex"]) is .Some(said) && said.at == "10,-20"
+    assert arguments(["link"]).is_some() && arguments(["link", "d"]).is_some() && arguments(["copy", "d", "--name", "New"]) is .Some(copied) && copied.name == "New"
+    for line in ["picture d p a.png --crop 1,2,3", "picture d p a.png --crop 0,0,0,5", "picture d p a.png --crop a,b,c,d", "export d a.png --scale 0", "export d a.png --scale 21",
+        "comment d p", "comment d p text --at 5", "recolour b red", "rename d", "remove", "restore", "undo", "redo d --any", "history", "open", "link a b", "draw", "copy d x"] {
+        let words: Vec<str> = []
+        for word in line.split(" ") { words.push(word.clone()) }
+        assert arguments(words).is_none()
+    }
+    assert arguments(["serve", "--port", "70000"]).is_none()
+    assert arguments(["new", "n", "--size", "0x100"]).is_none()
+    assert arguments(["apply", "d", "--page"]).is_none()
+    assert arguments(["reply", "d", "comment"]).is_none()
+    assert operations("{\"op\":\"add\"}\n\n{\"op\":\"set\"}")? == "[{\"op\":\"add\"},{\"op\":\"set\"}]"
+    assert operations("[{\"op\":\"add\"}]")? == "[{\"op\":\"add\"}]"
+    let broken = try { operations("{\"op\":\"add\"}\n\n{\"op\":}")? } catch { Refused { message, .. } => message, _ => "" }
+    assert broken == "Line 3 is not valid JSON. Nothing was changed."
+    let invalid: Option<str> = try operations("{} []")
+    assert invalid.is_none()
+    assert arguments(["brands", "--json"]).is_some()
+    assert arguments(["new", "n", "--brand"]).is_some()
+    assert arguments(["new", "n", "--brand", "--size", "10x10"]).is_none()
+    assert arguments(["new", "n", "--size", "10x10", "--brand"]).is_none()
+    assert arguments(["new", "n", "--brand", "--site", "example.com", "--local"]) is .Some(site) && site.site == "example.com" && site.local && site.flag
+    assert arguments(["new", "n", "--brand", "--from", "harbour"]) is .Some(begun) && begun.starter == "harbour"
+    for bad in [["new", "n", "--site", "example.com"].to_vec(), ["new", "n", "--brand", "--local"], ["new", "n", "--brand", "--site", "a", "--from", "b"], ["new", "n", "--brand", "--site", ""],
+        ["new", "n", "--brand", "--site", "a", "--size", "10x10"], ["export", "b", "f", "--dry-run"], ["export", "b", "f", "--install", "--clear"], ["check"], ["check", "a", "--local", "--install"], ["show", "d", "--strict"]] { assert arguments(bad).is_none() }
+    assert arguments(["export", "b", "f", "--install", "--dry-run"]) is .Some(placed) && placed.install && placed.dry_run && !placed.flag
+    assert arguments(["check", ".", "--brand", "b", "--json", "--strict"]) is .Some(looked_at) && looked_at.brand == "b" && looked_at.json && looked_at.strict && !looked_at.local
+    assert arguments(["use", "design"]).is_none()
+    assert arguments(["use", "design", "none"]).is_some()
+    assert arguments(["upload"]).is_none()
+    assert arguments(["cut-out", "a.jpg", "--at", "0.2,0.5", "--out", "b.png"]) is .Some(cut) && cut.at == "0.2,0.5" && cut.out == "b.png" && cut.operands.len() == 1
+    assert arguments(["cut-out", "a.jpg"]) is .Some(whole) && whole.at.is_empty() && whole.out.is_empty()
+    for bad in [["cut-out", "a.jpg", "b.jpg"].to_vec(), ["cut-out"], ["cut-out", "a.jpg", "--at", "0.2"], ["cut-out", "a.jpg", "--at", "left"], ["cut-out", "a.jpg", "--out", ""], ["cut-out-worker", "a"]] { assert arguments(bad).is_none() }
+    // photos has more options than the others and reads its own; photos_tests.blood has the rest of its cases.
+    assert arguments(["photos", "a", "--sheet", "out.png"]).is_some() && arguments(["photos"]).is_none() && arguments(["credits"]).is_none()
+    assert arguments(["upload", "a.svg", "b.pdf", "c.ttf"]).is_some()
+    assert arguments(["export", "brand"]).is_none()
+    assert arguments(["export", "brand", "folder"]).is_some()
+    assert arguments(["template", "list"]).is_some() && arguments(["template", "list", "--json"]) is .Some(listed) && listed.command == "template list" && listed.flag
+    assert arguments(["template", "keep", "d", "--page", "p", "--name", "Story"]) is .Some(kept) && kept.operands == ["d"] && kept.page == "p" && kept.name == "Story"
+    assert arguments(["template", "use", "t", "--design", "d", "--as", "Codex"]) is .Some(used_one) && used_one.operands == ["t"] && used_one.design == "d" && used_one.agent == "Codex"
+    assert arguments(["new", "n", "--template", "t"]) is .Some(started) && started.template == "t"
+    for line in ["template", "template x", "template list x", "template keep", "template keep a b", "template use t", "template use --design d", "template use t --design",
+        "new n --template t --brand", "new n --size 10x10 --template t", "new n --template"] {
+        let words: Vec<str> = []
+        for word in line.split(" ") { words.push(word.clone()) }
+        assert arguments(words).is_none()
+    }
+    assert arguments(["template", "use", "t", "--design", ""]).is_none() && arguments(["new", "n", "--template", ""]).is_none() && arguments(["template", "keep", "d", "--name", ""]).is_none()
+    assert arguments(["mcp"]).is_some() && arguments(["mcp", "x"]).is_none()
+    assert arguments(["apply", "d", "--as", "Codex", "--label", "Title", "--page", "p"]) is .Some(signed_step) && signed_step.agent == "Codex" && signed_step.label == "Title"
+    assert arguments(["reply", "d", "c", "Done.", "--done", "--as", "Codex"]) is .Some(signed_reply) && signed_reply.agent == "Codex" && signed_reply.flag
+    assert arguments(["reply", "d", "c", "Done.", "--as", ""]).is_none() && arguments(["show", "d", "--as", "Claude"]).is_some()
+    assert arguments(["wait", "d", "--for", "0.15"]).is_some() && arguments(["wait", "d", "--for", "-1"]).is_none()
+    assert arguments(["upload", "https://example.com/image", "--title", "A", "--author", "B", "--licence", "CC0", "--page", "https://example.com"]).is_some()
+}
+
+test "desma keeps brand and template ids apart from design ids and file names inside their folders" {
+    for name in ["brand--x", "Brand  - x", "brand - - x", "--brand--", "BRAND—x", "template--x", "Template - - x", "TEMPLATE—x"] {
+        assert type_of("${slug(name)}-abcdef") == "design"
+    }
+    assert valid_id("$TEMPLATE${slug("a long name ${"word ".repeat(40)}", 71 - TEMPLATE.len())}-abcdef")
+    assert design_file("/r", "template--x") == "/r/templates/template--x/template.json" && !is_brand("template--x") && !is_template("template-x")
+    let long = "$BRAND${slug("a long name ${"word ".repeat(40)}", 64)}-abcdef"
+    assert valid_id(long) && is_brand(long)
+    assert design_file("/r", "brand--x") == "/r/brands/brand--x/brand.json"
+    assert design_file("/r", "brand-x") == "/r/designs/brand-x/design.json"
+    assert leaf_name("../../etc/passwd") == "passwd" && leaf_name("C:\\x\\Logo.PDF") == "Logo.PDF"
+    assert file_extension("Logo.PDF") == "pdf" && file_extension("a.tar.gz") == "gz" && file_extension("photo.JPEG") == "jpg"
+    assert file_extension("none") == "bin" && file_extension("x.") == "bin" && file_extension("x.p/f") == "bin"
+    // Nothing a browser would run gets a type of its own.
+    for extension in ["html", "htm", "js", "mjs", "xhtml", "xml", "css", "bin", "exe"] { assert file_type(extension) == "application/octet-stream" }
+    assert stored_name("0123456789abcdef0123456789abcdef.pdf")
+    assert !stored_name("../server.json") && !stored_name("0123456789abcdef0123456789abcdef.a.b") && !stored_name("0123456789abcdef0123456789abcdef")
+    for path in ["DESIGN.md", "assets/logos/logo-2.svg", "brand.tokens.json"] { assert package_path(path) }
+    for path in ["", "/a", "a//b", "../a", "a/../b", "a/.hidden", "a b", "a\\b"] { assert !package_path(path) }
+}
+
+priv fn measured(bytes: [u8]) -> (u64, u64) {
+    let size = picture_size(bytes, picture_type(bytes)) ?? return (0, 0)
+    (size.w.to_u64(), size.h.to_u64())
+}
+
+test "desma reads picture sizes from their headers" {
+    assert measured(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x05\x00\x00\x00\x02\xd0") == (1280, 720)
+    assert measured(b"\x89PNG\r\n\x1a\n") == (0, 0)
+    assert measured(b"GIF89a\x40\x01\xf0\x00") == (320, 240)
+    // The first segment has to be stepped over to reach the frame header.
+    assert measured(b"\xff\xd8\xff\xe0\x00\x04AB\xff\xc2\x00\x11\x08\x01\x00\x02\x00\x03\x00") == (512, 256)
+    assert measured(b"\xff\xd8\xff\xe0\xff") == (0, 0)
+    assert measured(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x7f\x02\x00\xdf\x01\x00") == (640, 480)
+    assert measured(b"RIFF\x00\x00\x00\x00WEBPVP8 \x00\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x80\x02\xe0\x01") == (640, 480)
+    assert measured(b"RIFF\x00\x00\x00\x00WEBPVP8L\x00\x00\x00\x00\x2f\x7f\xc2\x77\x00\x00\x00\x00\x00\x00") == (640, 480)
+    assert measured(b"<svg xmlns='x' width=\"200px\" height='100' viewBox='0 0 1 1'>") == (200, 100)
+    assert measured(b"<svg viewBox=\"0 0 24 48\" stroke-width='3' width='100%' height='100%'><rect width='9'/></svg>") == (24, 48)
+    assert measured(b"<svg data-a='width=\"5\"' viewBox='0,0,30,40'>") == (30, 40)
+    assert measured(b"<svg xmlns='http://www.w3.org/2000/svg'/>") == (0, 0)
+}
+
+// The routes below share this shape: a private state folder, the bundled host, and a server without a socket.
+test "desma makes, copies, deletes and restores a brand beside the designs" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-brands")?
+        defer temp.close()?
+        let root = temp.path()
+        // An older state folder has designs and no brands or files.
+        std.sys.Fs.create_dir_mode("$root/designs", 0o700)?
+        prepare_state(root)?
+        assert directory("$root/brands") && directory("$root/files")
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            assert call(request(.Get, "/api/brands")).body_text()? == "[]"
+            let made = call(request(.Post, "/api/brands").body_json("{\"name\":\"The \\\"Artificer\\\": 🛠 a/../b\"}"))
+            assert made.status == 201
+            let id = std.json.Cursor.new(made.body).field("id")?.as_str()?
+            assert id.starts_with("brand--the-artificer-a-b-") && regular("$root/brands/$id/brand.json")
+            assert call(request(.Post, "/api/brands").body_json("{\"name\":\" \"}")).status == 400
+            let design = std.json.Cursor.new(call(request(.Post, "/api/designs").body_json("{\"name\":\"brand--x\"}")).body).field("id")?.as_str()?
+            assert !is_brand(design)
+
+            // A brand is edited through the routes a design has, and an invented type keeps its data.
+            let ops = "{\"ops\":[{\"op\":\"item.add\",\"folder\":\"colours\",\"item\":{\"id\":\"ink\",\"type\":\"color\",\"name\":\"Ink\",\"data\":{\"value\":\"#1B1A17\"}}},{\"op\":\"item.add\",\"folder\":\"guidelines\",\"item\":{\"id\":\"fade\",\"type\":\"motion preset\",\"name\":\"Fade\",\"note\":\"Slow\",\"data\":{\"ms\":[1,{\"a\":null}]}}}]}"
+            assert call(request(.Post, "/api/designs/$id/agent").body_json(ops)).status == 200
+            assert call(request(.Post, "/api/designs/$design/agent").body_json("{\"ops\":[{\"op\":\"design.set\",\"set\":{\"brand\":\"$id\"}}]}")).status == 200
+            let brands = call(request(.Get, "/api/brands")).body_text()?
+            assert brands.contains("\"colours\":[\"#1B1A17\"]") && brands.contains("\"things\":2") && brands.contains("\"designs\":1")
+            let designs = call(request(.Get, "/api/designs")).body_text()?
+            assert designs.contains("\"brand\":\"$id\"") && !designs.contains("\"id\":\"$id\"")
+
+            let copied = std.json.Cursor.new(call(request(.Post, "/api/designs/$id/copy")).body).field("id")?.as_str()?
+            assert is_brand(copied) && stored_text("$root/brands/$copied/brand.json")?.contains("motion preset")
+            // The design keeps the brand's ID while the brand is away, and finds it again.
+            assert call(request(.Get, "/api/designs/$id/live?client=window")).status == 200
+            assert call(request(.Delete, "/api/designs/$id")).status == 204
+            assert state.with { s => s.outbox.any { item => item.finish && (item.bytes.to_str() ?? "").contains("gone") } }
+            assert call(request(.Get, "/api/brands/$id/uses?colour=%231B1A17")).status == 404
+            assert call(request(.Post, "/api/brands/$id/recolour").body_json("{\"from\":\"#1B1A17\",\"to\":\"#000000\"}")).status == 404
+            assert call(request(.Post, "/api/brands/$id/export")).status == 404
+            assert call(request(.Get, "/api/designs")).body_text()?.contains(id)
+            assert call(request(.Post, "/api/removed/$id/restore")).status == 204
+            assert call(request(.Get, "/api/brands/$id/uses?colour=%231B1A17")).status == 200
+            // A design is not a brand, whatever route asks.
+            assert call(request(.Post, "/api/brands/$design/export")).status == 404
+
+            let broken = "$root/brands/brand--broken"
+            std.sys.Fs.create_dir_mode(broken, 0o700)?
+            std.sys.write_text("$broken/brand.json", "{not-json")?
+            assert call(request(.Get, "/api/brands")).body_text()?.contains("\"broken\":true")
+            assert call(request(.Get, "/api/designs/brand--broken")).status == 422
+        }
+    }
+}
+
+test "desma recolours every design of a brand, saves them and reports the ones it cannot read" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-recolour")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let brand = std.json.Cursor.new(call(request(.Post, "/api/brands").body_json("{\"name\":\"Ink\"}")).body).field("id")?.as_str()?
+            let ids: Vec<str> = []
+            for name in ["Open", "Closed", "Other"] {
+                let id = std.json.Cursor.new(call(request(.Post, "/api/designs").body_json("{\"name\":\"$name\"}")).body).field("id")?.as_str()?
+                let link = if name == "Other" { "null" } else { quoted(brand) }
+                let ops = "{\"ops\":[{\"op\":\"design.set\",\"set\":{\"brand\":$link}},{\"op\":\"page.set\",\"id\":\"page-1\",\"set\":{\"bg\":\"#1b1a17\"}}]}"
+                assert call(request(.Post, "/api/designs/$id/agent").body_json(ops)).status == 200
+                // Only a person can lock an element, so this one comes as a window's command.
+                let held = "{\"client\":\"person\",\"commands\":[{\"id\":\"held\",\"at\":1,\"do\":\"apply\",\"by\":\"you\",\"ops\":[{\"op\":\"add\",\"page\":\"page-1\",\"el\":{\"id\":\"held\",\"kind\":\"text\",\"x\":0,\"y\":0,\"w\":9,\"h\":9,\"lock\":true,\"p\":{\"color\":\"#1B1A17\"}}}]}]}"
+                assert call(request(.Post, "/api/designs/$id/run").body_json(held)).status == 200
+                ids.push(id)
+            }
+            state.with { mut s =>
+                for id in ids {
+                    let closed: Option<()> = try close_design(mut s, id)
+                    assert closed.is_some()
+                }
+            }
+            assert call(request(.Get, "/api/designs/${ids[0]}/live?client=window")).status == 200
+            let broken = "$root/designs/broken"
+            std.sys.Fs.create_dir_mode(broken, 0o700)?
+            std.sys.write_text("$broken/design.json", "{not-json")?
+
+            let uses = call(request(.Get, "/api/brands/$brand/uses?colour=%231b1a17")).body_text()?
+            assert uses.contains("\"name\":\"Open\",\"count\":2") && uses.contains("\"name\":\"Closed\",\"count\":2") && !uses.contains("Other")
+            assert uses.contains("\"broken\":[{\"id\":\"broken\"")
+            assert call(request(.Get, "/api/brands/$brand/uses?colour=red")).status == 400
+            assert call(request(.Post, "/api/brands/$brand/recolour").body_json("{\"from\":\"#1B1A17\",\"to\":\"blue\"}")).status == 400
+
+            state.with { mut s => s.outbox.clear() }
+            let done = call(request(.Post, "/api/brands/$brand/recolour").body_json("{\"from\":\"#1B1A17\",\"to\":\"#C8452B\"}"))
+            assert done.status == 200
+            let text = done.body_text()?
+            assert text.contains("\"name\":\"Open\",\"count\":1,\"skipped\":1") && text.contains("\"name\":\"Closed\",\"count\":1,\"skipped\":1")
+            assert text.contains("\"broken\":[{\"id\":\"broken\"") && stored_text("$broken/design.json")? == "{not-json"
+            // Both are on disk already, the open window heard of its change, and the closed one is closed again.
+            assert stored_text(design_file(root, ids[0]))?.contains("#C8452B") && stored_text(design_file(root, ids[1]))?.contains("#C8452B")
+            assert !stored_text(design_file(root, ids[2]))?.contains("#C8452B")
+            assert state.with { s => s.outbox.len() == 1 && (s.outbox[0].bytes.to_str() ?? "").contains("Brand colour changed") }
+            assert state.with { s => s.designs.contains(ids[0]) && !s.designs.contains(ids[1]) }
+        }
+    }
+}
+
+test "desma stores any file so that none of them can run, and exports a brand whole" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-files")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let page = call(request(.Post, "/api/files?name=..%2F..%2Fpage.html").body_bytes(b"<script>1</script>"))
+            assert page.status == 201
+            assert page.body_text()?.contains("\"file\":\"page.html\",\"mime\":\"application/octet-stream\",\"size\":18")
+            let src = std.json.Cursor.new(page.body).field("src")?.as_str()?
+            let served = call(request(.Get, src))
+            assert served.header("Content-Type") == .Some("application/octet-stream") && served.header("Content-Disposition") == .Some("attachment")
+            assert served.header("Content-Security-Policy") == .Some(UPLOAD_POLICY) && served.header("X-Content-Type-Options") == .Some("nosniff")
+            let font = std.json.Cursor.new(call(request(.Post, "/api/files?name=Text.woff2").body_bytes(b"wOF2")).body).field("src")?.as_str()?
+            assert !call(request(.Get, font)).has_header("Content-Disposition")
+            for bad in ["/api/files", "/api/files?name=", "/api/files?name=a%2F"] { assert call(request(.Post, bad).body_bytes(b"x")).status == 400 }
+            for bad in ["/files/server.json", "/files/..", "/files/0123456789abcdef0123456789abcdef.pdf"] { assert call(request(.Get, bad)).status == 404 }
+            let logo = std.json.Cursor.new(call(request(.Post, "/api/pictures").body_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")).body).field("src")?.as_str()?
+            assert call(request(.Get, logo)).header("Content-Security-Policy") == .Some(UPLOAD_POLICY)
+
+            let brand = std.json.Cursor.new(call(request(.Post, "/api/brands").body_json("{\"name\":\"Ink\"}")).body).field("id")?.as_str()?
+            let gone = "/pictures/0123456789abcdef0123456789abcdef.png"
+            let ops = "{\"ops\":[{\"op\":\"item.add\",\"folder\":\"logos\",\"item\":{\"type\":\"image\",\"name\":\"Logo\",\"data\":{\"src\":\"$logo\"}}},{\"op\":\"item.add\",\"folder\":\"logos\",\"item\":{\"type\":\"image\",\"name\":\"Gone\",\"data\":{\"src\":\"$gone\"}}},{\"op\":\"item.add\",\"folder\":\"logos\",\"item\":{\"type\":\"image\",\"name\":\"Sly\",\"data\":{\"src\":\"/pictures/../server.json\"}}}]}"
+            assert call(request(.Post, "/api/designs/$brand/agent").body_json(ops)).status == 200
+            // The work goes to a process with the record as it is now. This one stands in for it.
+            state.with { mut s =>
+                s.work = stand_in(root, "cat > got; printf '{\"status\":200,\"answer\":{\"path\":\"here\"}}\\n'")?
+                let conn = http.ConnId { slot: 1, gen: 1 }
+                start_kit(mut s, "export", brand, conn)?
+                kits_all(mut s)
+                assert body_to(s, conn) == "{\"path\":\"here\"}" && sent_to(s, conn).starts_with("HTTP/1.1 200")
+                let got = std.sys.Fs.read_text("$root/got")?
+                assert got.contains("\"job\":\"export\"") && got.contains(brand) && got.contains(leaf_name(logo)) && std.sys.Fs.list("$root/work")?.is_empty()
+            }
+        }
+    }
+}
+
+// One element as a window would send it.
+priv fn drawn(id: str, kind: str, more: str = "") -> str {
+    "{\"id\":\"$id\",\"kind\":\"$kind\",\"x\":0,\"y\":0,\"w\":9,\"h\":9,\"r\":0,\"o\":1,\"p\":{},\"fx\":[]$more}"
+}
+
+test "desma keeps a page as a template, starts designs from it, adds it to one, and brings a deleted one back" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-templates")?
+        defer temp.close()?
+        let root = temp.path()
+        // A state folder from a version that had no templates.
+        for leaf in ["designs", "brands", "removed", "pictures", "files", "runs"] { std.sys.Fs.create_dir_mode("$root/$leaf", 0o700)? }
+        prepare_state(root)?
+        assert directory("$root/templates")
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            assert call(request(.Get, "/api/templates")).body_text()? == "[]"
+            let src = std.json.Cursor.new(call(request(.Post, "/api/pictures").body_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")).body).field("src")?.as_str()?
+            let reeds = "{\"id\":\"reeds\",\"name\":\"Reeds\",\"type\":\"element\",\"by\":\"you\",\"params\":[],\"code\":\"ctx.fill();\"}"
+            let kinds = "{\"reeds\":$reeds,\"spare\":${reeds.replace("reeds", "spare")},\"tide\":{\"id\":\"tide\",\"type\":\"element\",\"by\":\"machine\"}}"
+            let els = "${drawn("a", "reeds")},${drawn("photo", "image").replace("\"p\":{}", "\"p\":{\"src\":\"$src\"}")},${drawn("held", "shape", ",\"lock\":true")},${drawn("gone", "lost")}"
+            let page = "{\"id\":\"page-1\",\"name\":\"Page 1\",\"w\":1080,\"h\":1920,\"bg\":\"#102030\",\"els\":[$els]}"
+            let body = "{\"name\":\"Story: 🛠 a/../b\",\"page\":$page,\"kinds\":$kinds}"
+            let made = call(request(.Post, "/api/templates").body_json(body))
+            assert made.status == 201
+            let id = std.json.Cursor.new(made.body).field("id")?.as_str()?
+            assert id.starts_with("template--story-a-b-") && regular("$root/templates/$id/template.json")
+            // The same limits as a new design.
+            for bad in ["{\"name\":\" \",\"page\":$page}", "{\"name\":\"x\"}", "{\"name\":\"x\",\"page\":{\"id\":\"p\"}}", "{\"page\":$page}"] {
+                assert call(request(.Post, "/api/templates").body_json(bad)).status == 400
+            }
+            let list = call(request(.Get, "/api/templates")).body_text()?
+            assert list.contains("\"id\":\"$id\",\"name\":\"Story: 🛠 a/../b\",\"page\":{\"id\":\"page-1\"") && list.contains("\"bg\":\"#102030\"")
+            assert list.contains("ctx.fill();") && !list.contains("spare") && !list.contains("\"tide\"") && list.contains("\"at\":")
+            assert call(request(.Get, "/api/designs")).body_text()? == "[]" && call(request(.Get, "/api/brands")).body_text()? == "[]"
+
+            // Two can have one name, and the newer one comes first.
+            let twin = std.json.Cursor.new(call(request(.Post, "/api/templates").body_json(body)).body).field("id")?.as_str()?
+            assert twin != id
+            let renamed = call(request(.Post, "/api/designs/$twin/rename").body_json("{\"name\":\"Newest\"}"))
+            assert renamed.status == 204
+            assert std.json.Cursor.new(call(request(.Get, "/api/templates")).body).index(0)?.field("name")?.as_str()? == "Newest"
+            assert call(request(.Post, "/api/designs/$twin/rename").body_json("{\"name\":\" \"}")).body_text()?.contains("Give the template a name")
+            let copied = std.json.Cursor.new(call(request(.Post, "/api/designs/$twin/copy")).body).field("id")?.as_str()?
+            assert is_template(copied) && regular("$root/templates/$copied/template.json")
+
+            // A new design has the page as it was kept, and nothing ties it to the template.
+            let fresh = call(request(.Post, "/api/designs").body_json("{\"name\":\"From a template\",\"template\":\"$id\"}"))
+            assert fresh.status == 201
+            let design = std.json.Cursor.new(fresh.body).field("id")?.as_str()?
+            let first = call(request(.Get, "/api/designs/$design")).body_text()?
+            assert type_of(design) == "design" && first.contains("\"name\":\"From a template\"") && first.contains("\"h\":1920") && first.contains("\"lock\":true") && first.contains("ctx.fill();")
+
+            // Adding one is a step like any other: windows hear of it, names that are taken change, and the lost kind is reported.
+            assert call(request(.Get, "/api/designs/$design/live?client=window")).status == 200
+            state.with { mut s => s.outbox.clear() }
+            let used = call(request(.Post, "/api/templates/$id/use").body_json("{\"design\":\"$design\",\"agent\":\"Codex\"}"))
+            assert used.status == 200 && used.body_text()? == "{\"id\":\"page-1-2\",\"missing\":[\"lost\"]}"
+            assert state.with { s => s.outbox.len() == 1 && (s.outbox[0].bytes.to_str() ?? "").contains("\"agent\":\"Codex\"") }
+            let both = call(request(.Get, "/api/designs/$design"))
+            let last = std.json.Cursor.new(both.body).field("design")?.field("pages")?.index(1)?
+            assert last.field("name")?.as_str()? == "Story: 🛠 a/../b" && last.field("els")?.index(2)?.field("id")?.as_str()? == "held-2"
+            for (path, body) in [("/api/templates/template--none/use", "{\"design\":\"$design\"}"), ("/api/templates/$design/use", "{\"design\":\"$design\"}"),
+                ("/api/templates/$id/use", "{\"design\":\"none\"}"), ("/api/designs", "{\"name\":\"x\",\"template\":\"$design\"}")] {
+                assert call(request(.Post, path).body_json(body)).status == 404
+            }
+            assert call(request(.Post, "/api/templates/$id/use").body_json("{\"design\":\"$design\",\"agent\":\"\"}")).status == 400
+
+            // The page a template came from can go. Its picture stays, because nothing in the server removes one.
+            assert call(request(.Delete, "/api/designs/$design")).status == 204
+            assert call(request(.Get, src)).status == 200
+
+            assert call(request(.Delete, "/api/templates/$design")).status == 404 && call(request(.Get, "/api/templates/$id")).status == 405
+            assert call(request(.Delete, "/api/templates/$id")).status == 204
+            assert directory("$root/removed/$id") && !directory("$root/templates/$id")
+            assert !call(request(.Get, "/api/templates")).body_text()?.contains(id)
+            assert call(request(.Delete, "/api/templates/$id")).body_text()?.contains("Template is missing")
+            assert call(request(.Post, "/api/removed/$id/restore")).status == 204
+            assert call(request(.Get, "/api/templates")).body_text()?.contains(id)
+        }
+    }
+}
+
+test "desma leaves out a template it cannot read, and tells the home page of every change to the list" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-broken-template")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        defer Native.js_close()
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let page = "{\"id\":\"page-1\",\"name\":\"Page 1\",\"w\":10,\"h\":10,\"bg\":\"#102030\",\"els\":[]}"
+            let empty = state.with { mut s => home_list(mut s)? }
+            let id = std.json.Cursor.new(call(request(.Post, "/api/templates").body_json("{\"name\":\"Card\",\"page\":$page}")).body).field("id")?.as_str()?
+            let one = state.with { mut s => home_list(mut s)? }
+            assert empty == "{\"designs\":[],\"brands\":[],\"templates\":\"\"}" && one != empty && state.with { mut s => home_list(mut s)? } == one
+            // Opening it changes nothing on the home page, and a new name does, before and after it is saved.
+            assert call(request(.Get, "/api/designs/$id")).status == 200
+            assert state.with { mut s => home_list(mut s)? } == one
+            assert call(request(.Post, "/api/designs/$id/rename").body_json("{\"name\":\"Quote\"}")).status == 204
+            let named = state.with { mut s => home_list(mut s)? }
+            assert named != one
+            state.with { mut s => close_design(mut s, id)? }
+            assert state.with { mut s => home_list(mut s)? } == named
+
+            let kept = stored_text("$root/templates/$id/template.json")?
+            for text in ["{not-json", "{}", "{\"v\":1,\"name\":\"x\",\"design\":{\"pages\":[]}}", "[]", ""] {
+                std.sys.write_text("$root/templates/$id/template.json", text)?
+                assert call(request(.Get, "/api/templates")).body_text()? == "[]"
+                assert call(request(.Post, "/api/designs").body_json("{\"name\":\"x\",\"template\":\"$id\"}")).status == 422
+                assert stored_text("$root/templates/$id/template.json")? == text
+            }
+            // A folder that is no template, and one with nothing in it.
+            std.sys.Fs.create_dir_mode("$root/templates/poster-abcdef", 0o700)?
+            std.sys.Fs.create_dir_mode("$root/templates/template--empty", 0o700)?
+            assert call(request(.Get, "/api/templates")).body_text()? == "[]"
+            assert state.with { mut s => home_list(mut s)? } == empty
+            std.sys.write_text("$root/templates/$id/template.json", kept)?
+            assert call(request(.Get, "/api/templates")).body_text()?.contains("Quote")
+
+            // Broken in one element: it is listed, and using it says why without touching the design.
+            let design = std.json.Cursor.new(call(request(.Post, "/api/designs").body_json("{\"name\":\"Poster\"}")).body).field("id")?.as_str()?
+            std.sys.write_text("$root/templates/$id/template.json", kept.replace("\"els\":[]", "\"els\":[${drawn("flat", "shape").replace("\"w\":9", "\"w\":\"wide\"")}]"))?
+            let refused = call(request(.Post, "/api/templates/$id/use").body_json("{\"design\":\"$design\"}"))
+            assert refused.status == 400 && refused.body_text()?.contains("The template could not be added: invalid w")
+            assert call(request(.Get, "/api/designs/$design")).body_text()?.contains("\"rev\":0")
+        }
+    }
+}
+
+test "desma lists brands from what it knows until a file changes" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-known")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        load_host(bundled()?)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 100 }
+        defer dispose(move s)
+        let made = design_js("blank", ["Ink"])?
+        let id = create_design(mut s, "Ink", made, "[]", BRAND)?
+        let first = home_list(mut s)?
+        assert first.contains(id) && s.designs.is_empty()
+        // With the host closed, only an entry that was kept can still answer.
+        Native.js_close()
+        assert home_list(mut s)? == first
+        std.sys.write_text(design_file(root, id), "{}")?
+        assert home_list(mut s)?.contains("\"broken\":true")
+    }
+}
+
+test "link summaries ignore missing, broken and expired files without opening any design" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-cold-links")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "", port: 4187, token: TOKEN, now: 10 }
+        defer dispose(move s)
+        for number in 0..50u64 {
+            let id = "old-$number"
+            let folder = design_dir(root, id)
+            std.sys.Fs.create_dir_mode(folder, 0o700)?
+            durable("$folder/links.json", b"[{\"id\":\"prior\",\"agent\":\"Claude\",\"since\":1,\"seen\":1}]")?
+        }
+        housekeeping(mut s, b"")
+        assert s.links.is_empty() && s.designs.is_empty()
+        assert links_json(mut s, "old-1", 50000000) == "[]"
+        assert links_json(mut s, "missing", 50000000) == "[]"
+        durable("${design_dir(root, "old-2")}/links.json", b"{wrong")?
+        assert links_json(mut s, "old-2", 50000000) == "[]"
+        durable("${design_dir(root, "old-3")}/links.json", b"")?
+        assert links_json(mut s, "old-3", 50000000) == "[]"
+        assert s.designs.is_empty()
+    }
+}
+
+test "a call is at work and a wait is not, and links.json follows a moved time later" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-links")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "", port: 4187, token: TOKEN, now: 10 }
+        defer dispose(move s)
+        let id = "kite-day"
+        std.sys.Fs.create_dir_mode(design_dir(root, id), 0o700)?
+        let file = "${design_dir(root, id)}/links.json"
+        let who = Session { key: session_digest("name", "Claude"), agent: "Claude" }
+        let (call, hold) = (http.ConnId { slot: 0, gen: 1 }, http.ConnId { slot: 1, gen: 1 })
+
+        begin_link(mut s, id, who, hold, true)?
+        assert links_json(mut s, id, wall_ms()).contains("\"busy\":false,\"listening\":true")
+        // Waiting for nothing leaves no trace of work. A wait that brought comments does.
+        end_links(mut s, hold, false)
+        assert links_json(mut s, id, wall_ms()).contains("\"busy\":false,\"listening\":false")
+        begin_link(mut s, id, who, hold, true)?
+        end_links(mut s, hold, true)
+        assert links_json(mut s, id, wall_ms()).contains("\"busy\":true,\"listening\":false") && links_json(mut s, id, wall_ms() + 8001).contains("\"busy\":false")
+
+        // The first call wrote the file. The later ones moved a time, which goes there after a minute or when the server stops.
+        let first = stored_text(file)?
+        begin_link(mut s, id, who, call, false)?
+        assert links_json(mut s, id, wall_ms() + 8001).contains("\"busy\":true")
+        end_links(mut s, call, false)
+        links_tick(mut s)
+        assert stored_text(file)? == first && s.links_due.len() == 1
+        s.now += 60000
+        links_tick(mut s)
+        let second = stored_text(file)?
+        assert second != first && s.links_due.is_empty()
+        begin_link(mut s, id, who, call, false)?
+        end_links(mut s, call, false)
+        write_due_links(mut s, true)
+        assert s.links_due.is_empty() && std.json.decode_bytes<Vec<SessionLink>>(std.bytes.of_str(stored_text(file)?))?.len() == 1
+        // A new name is written at once, and a deleted design gets no file back.
+        begin_link(mut s, id, Session { agent: "Reviewer", ..who.clone() }, call, false)?
+        assert stored_text(file)?.contains("Reviewer")
+        begin_link(mut s, id, Session { agent: "Reviewer", ..who.clone() }, call, false)?
+        let _ = s.links.remove(id)
+        std.sys.Fs.remove(file)?
+        write_due_links(mut s, true)
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+// Let the jobs of the brands go on until all of them are answered.
+priv fn kits_all(mut s: Server) needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } {
+    for _ in 0..1000u64 {
+        if s.kits.is_empty() { return }
+        kits_tick(mut s, b"")
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+}
+
+test "desma reads one website at a time in a process that ends with its time, its caller or the server" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-site")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        {
+            let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, now: 900000, work: stand_in(root, "cat > got; printf '{\"status\":200,\"answer\":{\"id\":\"brand--a\"}}\\n'")? }
+            defer dispose(move s)
+            let (one, two, three) = (http.ConnId { slot: 1, gen: 1 }, http.ConnId { slot: 2, gen: 1 }, http.ConnId { slot: 3, gen: 1 })
+            let ask = std.bytes.of_str("{\"address\":\" https://example.com \",\"name\":\"A\",\"local\":true}")
+            // The window may not open the network of this Mac, whatever it asks for.
+            start_site(mut s, std.json.Cursor.new(ask), false, one)?
+            assert !idle(s)
+            kits_all(mut s)
+            assert idle(s) && sent_to(s, one).starts_with("HTTP/1.1 201") && body_to(s, one) == "{\"id\":\"brand--a\"}"
+            let got = std.sys.Fs.read_text("$root/got")?
+            assert got.contains("\"address\":\"https://example.com\"") && got.contains("\"local\":false")
+            start_site(mut s, std.json.Cursor.new(ask), true, one)?
+            kits_all(mut s)
+            assert std.sys.Fs.read_text("$root/got")?.contains("\"local\":true")
+            // What the process says, and what is said for one that broke off.
+            for (program, status, says) in [("printf '{\"status\":422,\"error\":\"That page needs a sign-in.\"}\\n'", "422", "That page needs a sign-in."),
+                ("exit 1", "502", "The website could not be read, because desma broke off. Try it again."), ("echo hello", "502", "The website could not be read, because desma broke off. Try it again.")] {
+                s.outbox.clear()
+                s.work = stand_in(root, program)?
+                start_site(mut s, std.json.Cursor.new(ask), false, one)?
+                kits_all(mut s)
+                assert sent_to(s, one).starts_with("HTTP/1.1 $status") && body_to(s, one) == "{\"error\":${quoted(says)}}"
+            }
+            s.outbox.clear()
+            s.work = stand_in(root, "sleep 300 & echo $$! > started; wait")?
+            for conn in [one, two, three] { start_site(mut s, std.json.Cursor.new(ask), false, conn)? }
+            kits_tick(mut s, b"")
+            assert runs("$root/started")? && s.kits.len() == 3 && (s.kits.count { item => !item.child.is_empty() }) == 1
+            kit_disconnected(mut s, two)
+            kits_tick(mut s, b"")
+            assert s.kits.len() == 2
+            s.now += SITE_MS
+            std.sys.Fs.rename("$root/started", "$root/first")?
+            kits_tick(mut s, b"")
+            assert !runs("$root/first")? && sent_to(s, one).starts_with("HTTP/1.1 504") && runs("$root/started")?
+        }
+        // The last one goes with the server.
+        assert !runs("$root/started")?
+        clear_work(root)
+        assert std.sys.Fs.list("$root/work")?.is_empty()
+    }
+}
+
+test "desma offers the starters that are there, and none is no error" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-starters")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        let s = Server { root: root.clone(), web: "$root/web", port: 4187, token: TOKEN, now: 900000 }
+        defer dispose(move s)
+        assert starter_list(s)? == "[]"
+        std.sys.Fs.make_dir_all("$root/web/starter-brands")?
+        std.sys.write_text("$root/web/starter-brands/harbour.json", "{\"name\":\"Harbour\",\"folders\":[]}")?
+        std.sys.write_text("$root/web/starter-brands/broken.json", "{")?
+        assert starter_list(s)? == "[{\"id\":\"harbour\",\"name\":\"Harbour\",\"picture\":\"/api/brands/starters/harbour/picture\"}]"
+        for bad in ["../../secrets", "missing", ""] {
+            let why = try { let _ = starter_design(s, bad)?; 0 } catch { Refused { status, .. } => status, _ => ? }
+            assert why == 404
+        }
+        s.work = stand_in(root, "folder=$$(sed 's/.*\"folder\":\"\\([^\"]*\\)\".*/\\1/'); echo picture > \"$$folder/picture.png\"; printf '{\"status\":200,\"answer\":{}}\\n'")?
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        assert start_starter(mut s, "harbour", conn)?.is_none()
+        kits_all(mut s)
+        assert body_to(s, conn) == "picture\n"
+        // It is drawn once.
+        s.work = "$root/none"
+        assert start_starter(mut s, "harbour", conn)? is .Some(kept) && kept.status == 200
+    }
+}
+
+priv fn kit_part(home: str, path: str, text: str) -> Part needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "$home/part-${path.replace("/", "-")}"
+    std.sys.write_text(at, text)?
+    Part { path: path.clone(), at, sum: print_of(std.bytes.of_str(text)), text: true }
+}
+
+test "a second export replaces and removes only what the first one wrote" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desma-kit")?
+        defer temp.close()?
+        let home = temp.path()
+        let kept: Vec<str> = []
+        assert place_parts(home, [kit_part(home, "a.txt", "one")?, kit_part(home, "old/b.txt", "two")?, kit_part(home, "c.txt", "three")?], [], mut kept)?.len() == 3 && kept.is_empty()
+        std.sys.write_text("$home/package/mine.txt", "mine")?
+        std.sys.write_text("$home/package/c.txt", "changed")?
+        std.sys.write_text("$home/package/d.txt", "mine too")?
+        let list = place_parts(home, [kit_part(home, "a.txt", "one again")?, kit_part(home, "c.txt", "four")?, kit_part(home, "d.txt", "five")?], [], mut kept)?
+        assert kept == ["c.txt", "d.txt"] && list.len() == 3
+        for (path, text) in [("a.txt", "one again"), ("mine.txt", "mine"), ("c.txt", "changed"), ("d.txt", "mine too")] { assert stored_text("$home/package/$path")? == text }
+        assert !regular("$home/package/old/b.txt")
+        // A folder that became a link is not followed.
+        std.sys.Fs.make_dir_all("$home/elsewhere")?
+        std.sys.Fs.symlink("$home/elsewhere", "$home/package/linked")?
+        kept.clear()
+        let _ = place_parts(home, [kit_part(home, "linked/e.txt", "six")?], [], mut kept)?
+        assert kept == ["linked/e.txt"] && std.sys.Fs.list("$home/elsewhere")?.is_empty()
+    }
+}
+
+test "a brand is installed into a folder of its own and never through a link that leads out" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desma-install")?
+        defer temp.close()?
+        let root = std.sys.Fs.resolve(temp.path())?
+        for folder in ["code", "out"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+        std.sys.Fs.symlink("$root/out", "$root/code/.claude")?
+        std.sys.Fs.symlink("$root/gone", "$root/code/lost")?
+        std.sys.Fs.make_dir_all("$root/code/inner")?
+        std.sys.Fs.symlink("$root/code/inner", "$root/code/brand")?
+        for path in [".claude/skills/a/SKILL.md", "lost", "../out/a", "/a"] { assert "$path ${inside("$root/code", path) ?? "nowhere"}" == "$path nowhere" }
+        assert inside("$root/code", "brand/tokens.css") == .Some("$root/code/inner/tokens.css") && inside("$root/code", "new/a.txt") == .Some("$root/code/new/a.txt")
+        assert codebase("$root/code/deeper/still")? == "$root/code/deeper/still"
+        let home = std.sys.Env.var("HOME") ?? "/"
+        for bad in ["/", home, "$home/", "$home/.", ""] {
+            let why = try { let _ = codebase(bad)?; 0 } catch { Refused { status, .. } => status, _ => ? }
+            assert why == 400
+        }
+    }
+}
+
+priv fn shown(text: str, which: Comments) -> bool fails { std.json.Bad } { comment_shown(std.json.Cursor.new(std.bytes.of_str(text)), which)? }
+
+test "a named design lists the comments in which the person had the last word" {
+    // Pinned and never sent, sent, and answered again by the person.
+    for (text, waits) in [("{\"by\":\"you\"}", false), ("{\"by\":\"you\",\"replies\":[]}", false), ("{\"by\":\"you\",\"waiting\":true}", true),
+        ("{\"by\":\"claude\",\"waiting\":true}", true), ("{\"by\":\"claude\",\"replies\":[{\"by\":\"you\"}]}", false),
+        ("{\"by\":\"you\",\"replies\":[{\"by\":\"claude\"},{\"by\":\"you\"}]}", false)] {
+        assert shown(text, .Open)? && shown(text, .All)? && shown(text, .Waiting)? == waits
+    }
+    // Done, answered, or a note that an agent left.
+    for text in ["{\"by\":\"you\",\"done\":true}", "{\"by\":\"you\",\"waiting\":true,\"done\":true}", "{\"by\":\"you\",\"replies\":[{\"by\":\"you\"},{\"by\":\"claude\"}]}", "{\"by\":\"claude\"}"] {
+        assert !shown(text, .Open)? && !shown(text, .Waiting)? && shown(text, .All)?
+    }
+}

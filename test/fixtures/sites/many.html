@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- 20,000 elements, all inside the first four screens, so that the limits have to hold. The script stands in for a page of that
+     size. Read by scripts/read-site.mjs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stock of the seed library</title>
+<style>
+  body { margin: 0; background: #FFFFFF; color: #26331F; font: 12px/16px Helvetica, sans-serif; }
+  .grid { display: flex; flex-wrap: wrap; }
+  .grid > div { width: 14px; height: 14px; overflow: hidden; background: #DCE8D2; border: 1px solid #7E9A6C; }
+  .grid > div:nth-child(3n) { background: #F2D9A6; }
+</style>
+</head>
+<body>
+  <h1>Stock of the seed library</h1><p>Every packet that has a drawer of its own.</p>
+  <div class="grid"></div>
+  <script>
+    const grid = document.querySelector(".grid");
+    for (let i = 0; i < 10000; i++) { const cell = document.createElement("div"); cell.append(Object.assign(document.createElement("span"), { textContent: i % 100 })); grid.append(cell); }
+  </script>
+</body>
+</html>

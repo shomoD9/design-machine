@@ -1,0 +1,98 @@
+// Answers what a brand can do beyond a design: where its colours are used, and changing one. routes.blood calls it. The
+// exported folder is made by kitwork.blood, and the documents themselves stay in designs.blood and web/brand.js.
+namespace server
+
+// A design as these routes report it. `skipped` counts the places on locked elements that a recolour left alone.
+@derive(std.Json)
+priv struct Use { id: str, name: str, count: u64 }
+
+@derive(std.Json)
+priv struct Changed { id: str, name: str, count: u64, skipped: u64 }
+
+// One that could not be read or saved. A record that cannot be read does not say which brand it uses, so it is always named.
+@derive(std.Json)
+priv struct Failed { id: str, name: str, error: str }
+
+priv const UNREADABLE: str = "The design file could not be read. Inspect design.json."
+
+pub fn require_brand(root: str, id: str) -> () needs { std.sys.Fs } fails { Refused } {
+    if !valid_id(id) || !is_brand(id) || !directory(design_dir(root, id)) {
+        fail Refused { status: 404, message: "Brand is missing. Run desma brands to find it." }
+    }
+}
+
+// Count from the open replica, or else from the file without opening it.
+priv fn places(s: Server, id: str, colour: str) -> u64 needs { std.sys.Fs, std.sys.Clock, Native } fails { Refused } {
+    let record = if s.designs.contains(id) { "" } else { read_design(s.root, id)? }
+    std.num.parse_u64(design_js("uses", [id.clone(), move record, colour.clone()])?) ?? 0
+}
+
+pub fn brand_uses(mut s: Server, brand: str, colour: str) -> str
+needs { std.sys.Fs, std.sys.Clock, Native } fails { Refused, std.sys.IoError } {
+    require_brand(s.root, brand)?
+    let _ = design_js("colour", [colour.clone()])?
+    let uses: Vec<Use> = []
+    let broken: Vec<Failed> = []
+    for item in list_designs(mut s)? {
+        if item.broken {
+            broken.push(Failed { id: item.id.clone(), name: item.name.clone(), error: UNREADABLE.clone() })
+            continue
+        }
+        if (item.brand ?? "") != brand { continue }
+        try {
+            let count = places(s, item.id, colour)?
+            if count > 0 { uses.push(Use { id: item.id.clone(), name: item.name.clone(), count }) }
+        } catch {
+            Refused { message, .. } => broken.push(Failed { id: item.id.clone(), name: item.name.clone(), error: message })
+        }
+    }
+    "{\"designs\":${std.json.encode(uses)},\"broken\":${std.json.encode(broken)}}"
+}
+
+// Change the colour in one design and save it. Open windows get the change like any other edit, and a design that was closed
+// is closed again. When the save fails it stays open, so that housekeeping tries again.
+priv fn recolour_design(mut s: Server, item: Listing, request: str) -> Changed
+needs { std.sys.Fs, std.sys.Clock, Native } fails { Refused, std.sys.IoError, std.json.Bad } {
+    let live = s.designs.contains(item.id)
+    open_design(mut s, item.id)?
+    let ran = design_js("recolour", [item.id.clone(), request.clone()])?
+    let _ = broadcast_run(mut s, item.id, "@server", ran)?
+    if live { save_design(mut s, item.id)? } else { close_design(mut s, item.id)? }
+    let line = std.bytes.of_str(ran)
+    let value = std.json.Cursor.new(line)
+    Changed { id: item.id.clone(), name: item.name.clone(), count: value.field("count")?.as_u64()?, skipped: value.field("skipped")?.as_u64()? }
+}
+
+// The whole request runs in one turn of the reactor, so two calls at once are two steps in the order they arrived.
+pub fn brand_recolour(mut s: Server, brand: str, old: str, new: str) -> str
+needs { std.sys.Fs, std.sys.Clock, Native } fails { Refused, std.sys.IoError } {
+    require_brand(s.root, brand)?
+    let _ = design_js("colour", [old.clone()])?
+    let _ = design_js("colour", [new.clone()])?
+    let request = "{\"from\":${quoted(old)},\"to\":${quoted(new)}}"
+    let changed: Vec<Changed> = []
+    let broken: Vec<Failed> = []
+    for item in list_designs(mut s)? {
+        if item.broken {
+            broken.push(Failed { id: item.id.clone(), name: item.name.clone(), error: UNREADABLE.clone() })
+            continue
+        }
+        if (item.brand ?? "") != brand { continue }
+        try {
+            if places(s, item.id, old)? > 0 { changed.push(recolour_design(mut s, item, request)?) }
+        } catch {
+            Refused { message, .. } => broken.push(Failed { id: item.id.clone(), name: item.name.clone(), error: message })
+            std.sys.IoError { .. } => broken.push(Failed { id: item.id.clone(), name: item.name.clone(), error: "The change could not be saved. Check the state folder." })
+            std.json.Bad { .. } => broken.push(Failed { id: item.id.clone(), name: item.name.clone(), error: UNREADABLE.clone() })
+        }
+    }
+    "{\"designs\":${std.json.encode(changed)},\"broken\":${std.json.encode(broken)}}"
+}
+
+// The stored upload an exported file is copied from. Any other address is refused, whatever the brand says.
+pub fn upload_path(root: str, src: str) -> Option<str> {
+    let parts = src.split("/")
+    if parts.len() != 3 || !parts[0].is_empty() { return .None }
+    if (parts[1] == "pictures" && picture_name(parts[2])) || (parts[1] == "files" && stored_name(parts[2])) { return .Some("$root$src") }
+    .None
+}

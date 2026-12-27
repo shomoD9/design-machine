@@ -1,0 +1,268 @@
+// Takes the background out of stored pictures. The server waits for nobody, so each cut runs in a process of its own ("desma
+// cut-out-worker", server/cut.m), one at a time and only when somebody asks. routes.blood begins one with start_cut and holds the
+// connection, process.blood calls cuts_tick while there is work and ends the process with the server, and designs.blood tells
+// cut_disconnected who has left. The command "desma cut-out" and the tool cut_out are at the end, for cli.blood and mcp.blood.
+//
+// A cut-out is stored like an upload, under the hash of its bytes. cuts/ in the state folder keeps the answer of each cut in a
+// small file named after the source and the point, so that asking again takes no process.
+namespace server
+
+// The process ends itself after this long as well.
+// The first cut on a Mac can wait while macOS prepares its model: over 20 seconds was seen, where the next one took 0.3.
+pub const CUT_MS: u64 = 60000
+priv const MAX_CUTS: u64 = 64
+// Where the process writes, under the state folder. There is only one at a time, so there is only one such file.
+priv const MAKING: str = "cuts/making.png"
+priv const NO_BACKGROUND: str = "An SVG cannot be cut out. Give a PNG, JPEG, WebP, GIF or AVIF picture."
+
+// One source and point that somebody asked for.
+pub struct Cut {
+    pub name: str
+    pub file: str
+    pub at: str
+    // Everyone who asked for the same one.
+    pub waiting: Vec<http.ConnId>
+    // The answer, once there is one. It stays here while another desma writes the credits, and no longer than until `until`.
+    pub answer: str = ""
+    pub until: u64 = 0
+}
+
+// The process at work on the cut with that name.
+pub struct Cutter {
+    pub child: std.sys.IoChild
+    pub name: str
+    pub due: u64
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub said: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Nobody waits for it any more.
+    pub gone: bool = false
+}
+
+// ---- The server's side
+
+priv fn answered_src(answer: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(answer)
+    std.json.Cursor.new(bytes).field("src")?.as_str()?
+}
+
+// The answer from before, or nothing when there is none or its picture is no longer there.
+priv fn kept_cut(root: str, name: str) -> str needs { std.sys.Fs } {
+    let kept: Option<str> = try stored_text("$root/cuts/$name.json")
+    let answer = kept ?? return ""
+    let src = (try answered_src(answer)).ok() ?? ""
+    if src.starts_with("/pictures/") && picture_name(src[10..src.len()]) && regular("$root$src") { answer } else { "" }
+}
+
+// Check a request, and answer it at once when the same was cut before. Otherwise it goes to the end of the line and gets its
+// answer from cuts_tick.
+pub fn start_cut(mut s: Server, value: std.json.Cursor, conn: http.ConnId) -> Option<http.Response>
+needs { std.sys.Fs } fails { Refused, std.json.Bad, std.sys.IoError } {
+    let src = needed_argument(value, "src")?
+    let file = if src.starts_with("/pictures/") { src[10..src.len()].clone() } else { "" }
+    if !picture_name(file) { fail Refused { status: 400, message: "Give the src of a picture that is stored here, as desma upload prints it." } }
+    if file.ends_with(".svg") { fail Refused { status: 415, message: NO_BACKGROUND } }
+    if !regular("${s.root}/pictures/$file") { fail Refused { status: 404, message: "That picture is missing. Upload it again." } }
+    let name = file.clone()
+    let at = points_argument(value, "at", 2)?
+    if !at.is_empty() {
+        let point = numbers(at, 2) ?? []
+        for part in point {
+            if !(part >= 0.0 && part <= 1.0) { fail Refused { status: 400, message: "Give at as two numbers from 0 to 1, across and down." } }
+        }
+        // Four decimals are finer than a pixel, so two ways to write one point are one cut.
+        let across = (point[0] * 10000.0 + 0.5).to_u64()
+        let down = (point[1] * 10000.0 + 0.5).to_u64()
+        at = "${std.json.encode(across.to_f64() / 10000.0)},${std.json.encode(down.to_f64() / 10000.0)}"
+        name = "$file-$across-$down"
+    }
+    // Damaged credits are reported before any work. The source may have one that would be lost.
+    let _ = kept_credits(s.root)?
+    let answer = kept_cut(s.root, name)
+    if !answer.is_empty() && carry_credit(s.root, src, answered_src(answer)?)? { return .Some(response(200, answer)) }
+    if (s.cuts.find_index { item => item.name == name }) is .Some(i) {
+        s.cuts[i].waiting.push(conn)
+        return .None
+    }
+    if s.cuts.len() >= MAX_CUTS { fail Refused { status: 429, message: "Too many pictures are being cut out. Wait for some of them." } }
+    s.cuts.push(Cut { name, file, at, waiting: [conn], answer, until: s.now + 5000 })
+    .None
+}
+
+// Start the process for one cut. The paths are relative to the state folder, where it runs.
+priv fn start_cutter(mut s: Server, i: u64) -> () needs { std.sys.Process, Native } fails { Refused, std.sys.IoError } {
+    // Tests put a program of their own in its place, as they do for the one that draws.
+    let program = if s.cutter.is_empty() { executable()? } else { s.cutter.clone() }
+    let args: Vec<str> = ["cut-out-worker", "pictures/${s.cuts[i].file}", MAKING]
+    if !s.cuts[i].at.is_empty() { args.push(s.cuts[i].at.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(std.sys.Command { program, args, cwd: s.root.clone(), env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, options)?
+    s.cutters.push(Cutter { child: move child, name: s.cuts[i].name.clone(), due: s.now + CUT_MS })
+}
+
+// How the process ended, or nothing while it works. What it says is read meanwhile, because a full pipe would stop it.
+priv fn cutter_ended(mut item: Cutter) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    // Look for the end first. What the process said before it is still in the pipe then.
+    let ended = item.child.try_wait() ?? .None
+    for _ in 0..16u64 { if (item.child.read_stdout_within(mut item.output, 0) ?? 0) == 0 { break } }
+    for _ in 0..16u64 {
+        if (item.child.read_stderr_within(mut item.said, 0) ?? 0) == 0 { break }
+        if item.said.len() > 16384 { item.said.consume(item.said.len() - 4096) }
+    }
+    ended
+}
+
+// Read what the process printed, give its file the name of its bytes, and write the answer. cut.m says what each line is.
+priv fn cut_answer(root: str, item: Cutter, exit: std.sys.Exit) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let why = last_words(item.said.view_of())
+    match exit {
+        .Code { code: 0 } => ()
+        // It looked at the picture and found nothing to cut out.
+        .Code { code: 2 } if !why.is_empty() => fail Refused { status: 422, message: why }
+        .Code { .. } if !why.is_empty() => fail Refused { status: 503, message: why }
+        _ => fail Refused { status: 502, message: "The cut-out broke off without a result. Try it again." }
+    }
+    let lines = (item.output.to_str() ?? "").split("\n")
+    let hash = ""
+    let made: Vec<Vec<f64>> = []
+    if lines.len() >= 5 {
+        for (i, start, count) in [(0u64, "", 4u64), (1, "from ", 2), (2, "size ", 2), (3, "subjects ", 1)] {
+            if lines[i].starts_with(start) && numbers(lines[i][start.len()..lines[i].len()], count) is .Some(found) { made.push(found) }
+        }
+        if lines[4].starts_with("sha256 ") { hash = lines[4][7..lines[4].len()].clone() }
+    }
+    if made.len() != 4 || hash.len() != 64 || !std.enc.is_lower_hex(hash) || !regular("$root/$MAKING") {
+        fail Refused { status: 502, message: "The cut-out broke off without a result. Try it again." }
+    }
+    // The same 16 bytes name an upload, so a cut-out that comes back as a file is the same picture.
+    let src = "/pictures/${hash[0..32]}.png"
+    if !regular("$root$src") { std.sys.Fs.rename("$root/$MAKING", "$root$src")? }
+    let (crop, from, size) = (made[0].clone(), made[1].clone(), made[2].clone())
+    let answer = "{\"src\":${quoted(src)},\"w\":${side(size[0])},\"h\":${side(size[1])},\"crop\":{\"x\":${side(crop[0])},\"y\":${side(crop[1])},\"w\":${side(crop[2])},\"h\":${side(crop[3])}},\"from\":{\"w\":${side(from[0])},\"h\":${side(from[1])}},\"subjects\":${side(made[3][0])}}"
+    // This write waits for the disk, and the new name of the picture is on it by then.
+    durable("$root/cuts/${item.name}.json", std.bytes.of_str(answer))?
+    answer
+}
+
+// Send everyone who asked for this cut the same reply, and forget it.
+priv fn reply_cut(mut s: Server, i: u64, status: u16, text: str, date: [u8]) {
+    let done = s.cuts.remove(i) catch { std.NotFound { .. } => return }
+    for conn in done.waiting { finish_drawing(mut s, conn, if status == 200 { response(200, text) } else { error_reply(status, text) }, date) }
+}
+
+// One turn: take the result of the process, pass on the answers that are there, and start the next cut.
+pub fn cuts_tick(mut s: Server, date: [u8]) needs { std.sys.Process, std.sys.Fs, Native } {
+    if !s.cutters.is_empty() {
+        let ended = cutter_ended(mut s.cutters[0])
+        if ended.is_none() && !s.cutters[0].gone && s.now < s.cutters[0].due { return answer_cuts(mut s, date) }
+        let old = s.cutters.remove(0) catch { std.NotFound { .. } => return }
+        if !old.gone && (s.cuts.find_index { item => item.name == old.name }) is .Some(i) {
+            let refused: Option<(u16, str)> = .None
+            if ended is .Some(exit) {
+                try {
+                    s.cuts[i].answer = cut_answer(s.root, old, exit)?
+                    s.cuts[i].until = s.now + 5000
+                } catch {
+                    Refused { status, message } => refused = .Some((status, message))
+                    std.sys.IoError { kind, .. } => refused = .Some((500, io_message(kind)))
+                }
+            } else { refused = .Some((504, "The picture took longer than a minute. Try it again.")) }
+            if refused is .Some((status, message)) { reply_cut(mut s, i, status, message, date) }
+        }
+        let Cutter { child, .. } = move old
+        // This ends the process with everything it started, and is no more than tidying up when it has ended by itself.
+        std.sys.IoChild.abort(move child)
+        let _ = try std.sys.Fs.remove("${s.root}/$MAKING")
+    }
+    answer_cuts(mut s, date)
+    while s.cutters.is_empty() && (s.cuts.find_index { item => item.answer.is_empty() }) is .Some(i) {
+        let started: Option<()> = try start_cutter(mut s, i)
+        if started.is_none() {
+            reply_cut(mut s, i, 503, "The program that cuts out could not be started. Check that desma is still in its place.", date)
+        }
+    }
+}
+
+// The credit of the source goes with the cut-out before anyone hears of it.
+priv fn answer_cuts(mut s: Server, date: [u8]) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < s.cuts.len() {
+        if s.cuts[i].answer.is_empty() { i += 1; continue }
+        let answer = s.cuts[i].answer.clone()
+        let (status, text) = try {
+            if carry_credit(s.root, "/pictures/${s.cuts[i].file}", answered_src(answer)?)? { (200u16, answer) } else { (0u16, "") }
+        } catch {
+            Refused { status, message } => (status, message)
+            std.sys.IoError { kind, .. } => (500u16, io_message(kind))
+            std.json.Bad { .. } => (500u16, "The answer of the cut-out could not be read. Try it again.")
+        }
+        if status != 0 { reply_cut(mut s, i, status, text, date) }
+        else if s.now >= s.cuts[i].until { reply_cut(mut s, i, 503, "The credits are being written by another desma. Try it again.", date) }
+        else { i += 1 }
+    }
+}
+
+// Forget a caller that has gone. A cut that nobody waits for is dropped, and the next turn ends its process.
+pub fn cut_disconnected(mut s: Server, conn: http.ConnId) {
+    for i in 0..s.cuts.len() {
+        let left: Vec<http.ConnId> = []
+        for one in s.cuts[i].waiting { if one != conn { left.push(one) } }
+        s.cuts[i].waiting = left
+    }
+    s.cuts.retain { item => !item.waiting.is_empty() }
+    for item in mut s.cutters { if !(s.cuts.any { cut => cut.name == item.name }) { item.gone = true } }
+}
+
+// What a server that was killed has left half written.
+pub fn clear_cut(root: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("$root/$MAKING") }
+
+// ---- The command and the tool
+
+// Cut out a stored picture, or a file, which is stored first. The answer is that of the route.
+priv fn cut_picture(endpoint: Endpoint, stored: str, file: str, at: str) -> str
+needs { http.Client, std.sys.Fs } fails { Refused, std.json.Bad, std.Malformed } {
+    let src = stored.clone()
+    if !file.is_empty() {
+        let bytes = try { std.sys.Fs.read_regular_bounded(file, MAX_BODY)? } catch {
+            _ => fail Refused { status: 400, message: "Could not read $file. Give files of up to 40 MB." }
+        }
+        if picture_type(bytes.view_of()) == "svg" { fail Refused { status: 415, message: NO_BACKGROUND } }
+        let kept = accepted(send(endpoint, .Post, "/api/pictures", .Bytes { data: bytes.into_vec() }, 25000)?)?
+        src = std.json.Cursor.new(kept.body).field("src")?.as_str()?
+    }
+    let point = if at.is_empty() { "" } else { ",\"at\":${quoted(at)}" }
+    std.text.from_utf8_slice(checked(endpoint, .Post, "/api/pictures/cut", "{\"src\":${quoted(src)}$point}", DRAW_MS)?.body)?
+}
+
+// "desma cut-out". The line has the src and the size as that of desma upload does, and then the crop.
+pub fn run_cut_out(endpoint: Endpoint, word: str, at: str, out: str) -> ()
+needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { Refused, std.json.Bad, std.Malformed, std.sys.IoError } {
+    // The server says what is wrong with an address of another place.
+    let stored = word.starts_with("/pictures/") || word.contains("://")
+    let answer = cut_picture(endpoint, if stored { word.clone() } else { "" }, if stored { "" } else { word.clone() }, at)?
+    print_line(answer)?
+    if !out.is_empty() { write_file(out, checked(endpoint, .Get, answered_src(answer)?)?.body.view_of())? }
+}
+
+// The tool cut_out answers in words, and with the picture on grey, 512 pixels on its longer side, to show what was kept.
+priv fn cut_tool(endpoint: Endpoint, input: std.json.Cursor) -> str needs { http.Client, std.sys.Fs } fails { Refused, std.json.Bad, std.Malformed } {
+    let stored = text_argument(input, "src")?
+    let file = text_argument(input, "path")?
+    if stored.is_empty() == file.is_empty() { fail Refused { status: 400, message: "Give either a src or a path." } }
+    if !file.is_empty() && !file.starts_with("/") { fail Refused { status: 400, message: "Give path as a whole path on this Mac." } }
+    let answer = std.bytes.of_str(cut_picture(endpoint, stored, file, points_argument(input, "at", 2)?)?)
+    let value = std.json.Cursor.new(answer)
+    let src = value.field("src")?.as_str()?
+    let (w, h) = (value.field("w")?.as_u64()?, value.field("h")?.as_u64()?)
+    let (crop, from, count) = (value.field("crop")?, value.field("from")?, value.field("subjects")?.as_u64()?)
+    let words = "$src is $w by $h pixels. In the source of ${from.field("w")?.as_u64()?} by ${from.field("h")?.as_u64()?} it was at ${crop.field("x")?.as_u64()?},${crop.field("y")?.as_u64()?},${crop.field("w")?.as_u64()?},${crop.field("h")?.as_u64()?} (x,y,w,h). The source has $count ${if count == 1 { "subject" } else { "subjects" }}."
+    let long = std.num.max(w, h)
+    let (across, down) = (std.num.max(w * 512 / long, 1), std.num.max(h * 512 / long, 1))
+    let page = "{\"id\":\"cut-out\",\"name\":\"Cut-out\",\"w\":$across,\"h\":$down,\"bg\":\"#808080\",\"els\":[${picture_element("picture", "Picture", 0, 0, across, down, src)}]}"
+    // The cut-out is stored by now, so a failure here takes nothing from the answer.
+    let shown = try {
+        let drawn = checked(endpoint, .Post, "/api/picture", "{\"page\":$page,\"kinds\":{},\"width\":$across}", 60000)?
+        "{\"type\":\"image\",\"data\":\"${std.enc.base64_str(drawn.body.view_of(), .Standard)}\",\"mimeType\":\"image/png\"}"
+    } catch { Refused { message, .. } => text_item("It could not be drawn here. $message") }
+    "${text_item(words)},$shown"
+}

@@ -1,0 +1,101 @@
+// Wraps js.c, platform.c, draw.m, cut.m, read.m and press.m for desma's server loop and command dispatcher.
+namespace server
+
+extern service Native {
+    fn js_open(source: [u8]) -> i32 = "desma_js_open"
+    fn js_call(method: [u8], count: u64, a: [u8], b: [u8], c: [u8]) -> i64 = "desma_js_call"
+    fn js_size() -> u64 = "desma_js_size"
+    fn js_take(mut out: [u8]) = "desma_js_take"
+    fn js_close() = "desma_js_close"
+    fn executable(mut out: [u8]) -> u64 = "desma_executable"
+    fn is_editor(path: std.ffi.CStr) -> bool = "desma_is_editor"
+    fn agent_app(mut out: [u8]) -> u64 = "desma_agent_app"
+    fn bundle_id(path: std.ffi.CStr, mut out: [u8]) -> u64 = "desma_bundle_id"
+    fn mcp_poll(input_open: bool, timeout: i32) -> i32 = "desma_mcp_poll"
+    fn mcp_spawn(exe: std.ffi.CStr) -> i32 = "desma_mcp_spawn"
+    fn mcp_close_input(slot: i32) = "desma_mcp_close_input"
+    fn mcp_write(slot: i32, data: [u8]) -> i64 = "desma_mcp_write"
+    fn mcp_read(slot: i32, mut data: [u8]) -> i64 = "desma_mcp_read"
+    fn mcp_end(slot: i32) = "desma_mcp_end"
+    fn touch_font(path: std.ffi.CStr) = "desma_touch_font"
+    fn pid() -> i32 = "desma_pid"
+    fn spawn_server(exe: std.ffi.CStr, log: std.ffi.CStr) -> i32 = "desma_spawn_server"
+    fn term(pid: u32) = "desma_term"
+    fn reap() = "desma_reap"
+    fn draw(url: std.ffi.CStr) -> i32 = "desma_draw"
+    fn cut(source: std.ffi.CStr, out: std.ffi.CStr, at: std.ffi.CStr) -> i32 = "desma_cut"
+    // These two leave their answer for web_size and web_take.
+    fn read_site(address: std.ffi.CStr, script: std.ffi.CStr, local: bool) = "desma_read_site"
+    fn fetch(request: std.ffi.CStr) = "desma_fetch"
+    fn web_size() -> u64 = "desma_web_size"
+    fn web_take(mut out: [u8]) = "desma_web_take"
+    fn shrink(source: std.ffi.CStr, out: std.ffi.CStr, longest: i32) -> i32 = "desma_shrink"
+    fn print(page: std.ffi.CStr, out: std.ffi.CStr) -> bool = "desma_print"
+}
+
+pub struct BridgeError { pub message: str }
+
+// Blood owns the UTF-8 strings before any further call can reuse the native buffer.
+priv fn js_output() -> str needs { Native } {
+    let buffer = std.bytes.Bytes.new()
+    let size = Native.js_size()
+    buffer.resize(size, 0)
+    Native.js_take(mut buffer.slice_mut(0, size))
+    buffer.to_str() ?? ""
+}
+
+pub fn load_host(source: [u8]) needs { Native } fails { BridgeError } {
+    if Native.js_open(source) != 0 {
+        let message = js_output()
+        Native.js_close()
+        fail BridgeError { message }
+    }
+}
+
+pub fn js(method: str, args: Vec<str>) -> str needs { Native } fails { BridgeError } {
+    let a = args.get_cloned(0) ?? ""
+    let b = args.get_cloned(1) ?? ""
+    let c = args.get_cloned(2) ?? ""
+    let result = Native.js_call(std.bytes.of_str(method), args.len(),
+        std.bytes.of_str(a), std.bytes.of_str(b), std.bytes.of_str(c))
+    let message = js_output()
+    if result < 0 { fail BridgeError { message } }
+    message
+}
+
+// Resolve links before asset lookup, build comparison or starting another desma process.
+pub fn executable() -> str needs { Native } fails { Refused } {
+    let raw = std.bytes.Bytes.new()
+    raw.resize(4096, 0)
+    let length = Native.executable(mut raw.slice_mut(0, 4096))
+    raw.truncate(length)
+    if length == 0 { fail Refused { status: 500, message: "desma could not resolve its executable. Check the app or rebuild desma." } }
+    raw.to_str() ?? fail Refused { status: 500, message: "Move desma to a path that can be read as UTF-8." }
+}
+
+// A process without a Mac app (or with a path we cannot send as UTF-8) has no app to record.
+pub fn agent_app() -> str needs { Native } {
+    let raw = std.bytes.Bytes.new()
+    raw.resize(4096, 0)
+    let length = Native.agent_app(mut raw.slice_mut(0, 4096))
+    raw.truncate(length)
+    raw.to_str() ?? ""
+}
+
+// Connection settings need only the identifier, and get it without starting a program for each app.
+pub fn bundle_id(app: str) -> str needs { Native } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(app) ?? return ""
+        let raw = std.bytes.Bytes.new()
+        raw.resize(4096, 0)
+        let length = Native.bundle_id(path, mut raw.slice_mut(0, 4096))
+        raw.truncate(length)
+        raw.to_str() ?? ""
+    }
+}
+
+// Record the executable at startup, so a later rebuild at the same path changes the comparison.
+pub fn build_id(exe: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(exe)?
+    "$exe:${info.len}:${info.modified.ns}"
+}

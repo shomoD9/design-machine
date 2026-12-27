@@ -1,0 +1,279 @@
+// Owns desma's state paths, record persistence, and file type checks. Routes and CLI startup call it.
+namespace server
+
+pub const MAX_BODY: u64 = 40 * 1024 * 1024
+pub const MAX_THUMB: u64 = 2 * 1024 * 1024
+pub const VERSION: str = "1.0.1"
+
+pub struct Refused { pub status: u16, pub message: str }
+
+pub fn state_path() -> str needs { std.sys.Env } fails { Refused } {
+    if std.sys.Env.var_non_empty("DESMA_STATE") is .Some(path) { return path }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail Refused { status: 500, message: "Set HOME or DESMA_STATE and try again." }
+    }
+    std.path.join(home, "Library/Application Support/Desma")
+}
+
+// Validate a path component in its wire form. Encoded separators are never decoded here.
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+pub fn random_hex(count: u64) -> str needs { std.sys.Random } fails { Refused } {
+    let bytes = try { std.sys.Random.bytes(count)? } catch {
+        std.os.Errno { .. } => fail Refused { status: 500, message: "Could not make a random ID. Retry the request." }
+    }
+    std.enc.hex_str(bytes)
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+pub fn quoted(value: str) -> str { std.json.encode(value) }
+
+
+pub fn raw(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(value.raw()?) ?? fail std.json.Bad { at: 0, expected: "UTF-8 JSON", found: .Other }
+}
+
+// Read only real directories, even if an on-disk entry has a syntactically valid ID.
+pub fn directory(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) { return info.kind == .Dir }
+    false
+}
+
+pub fn regular(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) { return info.kind == .File }
+    false
+}
+
+pub fn private_directory(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if (try std.sys.Fs.lstat(path)) is .Err(error) && error.kind == .NotFound {
+        // Another ensure can create the directory between the lookup and mkdir. Check it below either way.
+        if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(create_error) && create_error.kind != .Exists {
+            fail create_error
+        }
+    }
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .Dir || (info.mode.to_u32() & 0o077) != 0 {
+        fail Refused { status: 500, message: "Give $path mode 0700 and use a real directory." }
+    }
+}
+
+pub fn prepare_state(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    private_directory(path)?
+    // A state folder from an earlier version gets the ones it lacks here.
+    for leaf in ["designs", "brands", "templates", "removed", "pictures", "files", "cuts", "starters", "work"] {
+        private_directory(std.path.join(path, leaf))?
+    }
+}
+
+// The atomic helper owns cleanup on write failure.
+priv fn staged(path: str, bytes: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    try { file.write_all(bytes)? } catch {
+        e => {
+            file.abort()
+            fail e
+        }
+    }
+    move file
+}
+
+// Sync both the data and the rename.
+pub fn durable(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    staged(path, bytes)?.commit_durable(.Stable)?
+}
+
+// Without the sync, which takes about 10 ms on this Mac. For a file that may be lost when the power goes.
+pub fn unsynced(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    staged(path, bytes)?.commit()?
+}
+
+pub fn stored_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BODY)?.to_str()?
+}
+
+// A brand or a template is a design document kept in a folder of its own. Its ID says which it is, and no slug has two hyphens
+// in a row, so a design can never be given an ID that reads as one of theirs.
+pub const BRAND: str = "brand--"
+pub const TEMPLATE: str = "template--"
+
+pub fn is_brand(id: str) -> bool { id.starts_with(BRAND) }
+pub fn is_template(id: str) -> bool { id.starts_with(TEMPLATE) }
+
+// The word for what an ID names. It is the word in messages, the name of the file, and with an s the name of the folder.
+pub fn type_of(id: str) -> str { if is_brand(id) { "brand" } else if is_template(id) { "template" } else { "design" } }
+
+// What a new ID of the same sort begins with.
+pub fn prefix_of(id: str) -> str { if is_brand(id) { BRAND } else if is_template(id) { TEMPLATE } else { "" } }
+
+pub fn design_dir(root: str, id: str) -> str { "$root/${type_of(id)}s/$id" }
+
+pub fn design_file(root: str, id: str) -> str { "${design_dir(root, id)}/${type_of(id)}.json" }
+
+// Keep the slug in the ID grammar even when the original name is entirely non-ASCII. That of a brand or a template is shorter,
+// which leaves room for its prefix within the 80 characters of an ID. `empty` is what a name without one Latin letter or digit
+// becomes.
+pub fn slug(name: str, limit: u64 = 72, empty: str = "design") -> str {
+    let text = ""
+    let gap = false
+    for i in 0..name.len() {
+        if text.len() >= limit { break }
+        let b = name.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            if gap && !text.is_empty() { text.push("-") }
+            text.push(std.text.from_utf8_slice([lower]) ?? "")
+            gap = false
+        } else { gap = true }
+    }
+    if text.is_empty() { empty.clone() } else { text }
+}
+
+// Dimensions and JSON literals are shared by the default creation route and desma new.
+pub fn empty_design(name: str, w: u64, h: u64) -> str {
+    "{\"v\":1,\"name\":${quoted(name)},\"kinds\":{},\"folders\":[],\"pages\":[{\"id\":\"page-1\",\"name\":\"Page 1\",\"w\":$w,\"h\":$h,\"bg\":\"#F3EDDD\",\"els\":[]}]}"
+}
+
+pub fn media_type(extension: str) -> str {
+    match extension {
+        "png" => "image/png"
+        "jpg" => "image/jpeg"
+        "webp" => "image/webp"
+        "gif" => "image/gif"
+        "avif" => "image/avif"
+        "svg" => "image/svg+xml"
+        "html" => "text/html; charset=utf-8"
+        "js" => "text/javascript; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "woff2" => "font/woff2"
+        "woff" => "font/woff"
+        _ => ""
+    }
+}
+
+pub fn picture_name(file: str) -> bool {
+    let parts = file.split(".")
+    if parts.len() != 2 || parts[0].len() != 32 || !std.enc.is_lower_hex(parts[0]) { return false }
+    let extensions: Vec<str> = ["png", "jpg", "webp", "gif", "avif", "svg"]
+    extensions.contains(parts[1])
+}
+
+// The media types of files kept as they are. Pages, scripts and anything unknown are never given a type a browser would run.
+pub fn file_type(extension: str) -> str {
+    match extension {
+        "png" | "jpg" | "webp" | "gif" | "avif" | "svg" | "woff" | "woff2" => media_type(extension)
+        "otf" => "font/otf"
+        "ttf" => "font/ttf"
+        "pdf" => "application/pdf"
+        "md" => "text/markdown; charset=utf-8"
+        "txt" => "text/plain; charset=utf-8"
+        "json" => "application/json"
+        "zip" => "application/zip"
+        "ase" => "application/x-adobe-ase"
+        "mp4" => "video/mp4"
+        "mov" => "video/quicktime"
+        "mp3" => "audio/mpeg"
+        _ => "application/octet-stream"
+    }
+}
+
+priv fn plain_extension(text: str) -> bool {
+    if text.is_empty() || text.len() > 12 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+// The extension a stored file gets. A name without a usable one gets "bin".
+pub fn file_extension(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 { return "bin" }
+    let last = std.text.ascii_lower_str(parts[parts.len() - 1])
+    if last == "jpeg" { return "jpg" }
+    if plain_extension(last) { last } else { "bin" }
+}
+
+// Uploads carry a name to show. Only its last component is kept, and it never becomes part of a path here.
+pub fn leaf_name(name: str) -> str {
+    let parts = name.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn stored_name(file: str) -> bool {
+    let parts = file.split(".")
+    parts.len() == 2 && parts[0].len() == 32 && std.enc.is_lower_hex(parts[0]) && plain_extension(parts[1])
+}
+
+// A path inside an exported brand. brand.js already writes only these; the check keeps a mistake there inside the folder.
+pub fn package_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 240 { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.') { return false }
+        }
+    }
+    true
+}
+
+pub fn png(bytes: [u8]) -> bool {
+    bytes.len >= 8 && bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+}
+
+// Identify uploads by the bytes. SVG is served with its own sandbox policy.
+pub fn picture_type(bytes: [u8]) -> str {
+    if png(bytes) { return "png" }
+    if bytes.len >= 3 && bytes[0..3] == b"\xff\xd8\xff" { return "jpg" }
+    if bytes.len >= 6 && (bytes[0..6] == b"GIF87a" || bytes[0..6] == b"GIF89a") { return "gif" }
+    if bytes.len >= 12 && bytes[0..4] == b"RIFF" && bytes[8..12] == b"WEBP" { return "webp" }
+    if bytes.len >= 16 && bytes[4..8] == b"ftyp" {
+        let end = std.num.min(bytes.len, 64)
+        for index in 2..end / 4 {
+            if index == 3 { continue }
+            if bytes[index * 4..index * 4 + 4] == b"avif" || bytes[index * 4..index * 4 + 4] == b"avis" { return "avif" }
+        }
+    }
+    let end = std.num.min(bytes.len, 256)
+    let head = std.text.from_utf8_slice(bytes[0..end]) ?? ""
+    let trimmed = head.trim()
+    if trimmed.starts_with("<svg") && trimmed.len() > 4 && " >\t\r\n".contains(trimmed[4..5]) { return "svg" }
+    if trimmed.starts_with("<?xml") && trimmed.contains("<svg") { return "svg" }
+    ""
+}
+
+// Names are shown on the page and in the history. The limit is the one replica.js puts on a step's agent.
+pub fn agent_name(name: str) -> bool {
+    if name.trim().is_empty() || std.text.char_count(name) > 40 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || (b == 0xC2 && i + 1 < name.len() && name.byte(i + 1) < 0xA0) { return false }
+    }
+    true
+}
+
+// Shorten to a number of characters without cutting one in half.
+priv fn cut(text: str, limit: u64) -> str {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if (text.byte(i) & 0xC0) != 0x80 {
+            if count == limit { return text[0..i].clone() }
+            count += 1
+        }
+    }
+    text.clone()
+}

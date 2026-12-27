@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- The first page of the Mac app: a picture whose blank page is the design about to be made, the sizes, then the designs, the
+     brands and the templates. home.js fills it. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desma</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<script>/* The stored look, before the first paint: dark unless light was chosen (look.js). */ try { if (localStorage.getItem("look") === "light") document.documentElement.dataset.theme = "light"; } catch {}</script>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="home.css">
+<!-- The lists are asked for before the scripts have loaded, so that they are here when home.js wants them. -->
+<link rel="preload" as="fetch" href="/api/designs" crossorigin><link rel="preload" as="fetch" href="/api/brands" crossorigin><link rel="preload" as="fetch" href="/api/templates" crossorigin>
+<script type="module" src="home.js"></script>
+</head>
+<body class="home open">
+<header id="top"></header>
+<main id="all">
+  <section id="scene" aria-label="New design"></section>
+  <section id="designs" aria-label="Your designs"></section>
+  <section id="brands" aria-label="Brands"></section>
+  <section id="templates" aria-label="Templates"></section>
+</main>
+<div id="layer"></div>
+<div id="toast" role="status"></div>
+</body>
+</html>

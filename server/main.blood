@@ -1,0 +1,106 @@
+// Entry point for desma. It wires the process services and dispatches the server, the MCP server or a single command.
+namespace server
+
+priv fn dispatch_cli(options: Arguments) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Random, std.sys.Process, std.tasks.Tasks, Native
+} fails { Refused, std.sys.IoError, std.json.Bad, std.Malformed, BridgeError } {
+    if options.command == "help" || options.command == "--help" {
+        print_line(HELP)?
+        return 0
+    }
+    // The process that draws for the server. It is started by renderer.blood and is not for people, so desma help leaves it out.
+    if options.command == "draw" {
+        return provide { std.mem.Arena } { if Native.draw(std.ffi.CStr.from_str(options.operands[0])?) == 0 { 0 } else { 1 } }
+    }
+    // The process that cuts a picture out for the server, which cutout.blood starts, is hidden in the same way.
+    if options.command == "cut-out-worker" {
+        return provide { std.mem.Arena } {
+            Native.cut(std.ffi.CStr.from_str(options.operands[0])?, std.ffi.CStr.from_str(options.operands[1])?,
+                std.ffi.CStr.from_str(options.operands.get_cloned(2) ?? "")?).to_u8()
+        }
+    }
+    if options.command == "guide" {
+        // Reading the guide connects a custom agent even if there is no server to talk to.
+        if (try state_path()) is .Ok(root) && (try agent_argument(options.agent)) is .Ok(named) {
+            let who = cli_session(named)
+            let _ = register_client(root, ClientRegistration { name: registration_name(who), version: "", at: 0, app: agent_app() })
+        }
+        let _ = load_design_host(executable()?)?
+        defer Native.js_close()
+        print_line(design_js("guide", [])?)?
+        return 0
+    }
+    // The process that searches for the server is hidden in the same way, and gets its folder from finder.blood.
+    let root = if options.command == "find" || options.command == "work" || options.command == "font-worker" || options.command == "update-worker" { "" } else { state_path()? }
+    if options.command == "serve" {
+        serve(root, options.port, options.flag)?
+        return 0
+    }
+    // The process that reads websites and writes kits for the server is hidden as well.
+    if options.command == "work" {
+        return provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { run_work()? }
+    }
+    // There are two clients. The one for the picture archives takes HTTPS only and refuses private addresses. PublicWeb holds
+    // on to it, and photos.blood reaches it by no other way.
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        provide { PublicWeb } {
+            // A font worker talks only to the fixed Google hosts and never connects back to the server.
+            if options.command == "font-worker" { return run_font(options.operands[0], options.operands[1], options.operands[2])? }
+            // The process that asks for the newest version is hidden as well, and talks to one fixed address.
+            if options.command == "update-worker" { return run_update()? }
+            // The other makes requests only to the validated 127.0.0.1 address in server.json.
+            provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                if options.command == "mcp" {
+                    run_mcp(root)?
+                    return 0
+                }
+                if options.command == "mcp-call" { run_mcp_call(root)?; return 0 }
+                if options.command == "find" { return run_find(options.operands)? }
+                if options.command == "photos" { return run_photos(root, options)? }
+                let endpoint = if options.command == "ensure" { ensure(root)? } else { working_server(root)? }
+                // This signature goes with each request, independent of what is being changed in the document.
+                endpoint.session = cli_session(agent_argument(options.agent)?)
+                // Unnamed commands do not create links, so their hot path needs no process lookup.
+                if !endpoint.session.key.is_empty() { endpoint.session.app = agent_app() }
+                if options.command == "credits" {
+                    print_line(credits_text(root, endpoint, options.operands[0])?)?
+                    return 0
+                }
+                run_cli(root, options, endpoint)?
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    // The pool starts its threads when there is work for them, which is when "desma photos" asks its archives at once.
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let .Some(options) = arguments(std.os.args()) else {
+            std.sys.Stdio.eprintln("Run desma help for the command syntax.")
+            return 2
+        }
+        try { dispatch_cli(options)? } catch {
+            Refused { message, .. } => {
+                std.sys.Stdio.eprintln(message.split("\n")[0])
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln(io_message(kind))
+                1
+            }
+            BridgeError { message } => {
+                std.sys.Stdio.eprintln("Rebuild target/host.js before starting desma ($message).")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln(NOT_TEXT)
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln(NOT_JSON)
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "desma",
+  "owner": { "name": "Shomo", "url": "https://shomo.dev" },
+  "description": "Desma: you and your agent work on the same designs.",
+  "plugins": [
+    {
+      "name": "desma",
+      "source": "./",
+      "description": "Posters, posts, slides, covers and whole brands with exact text. You open the same design in the Mac app and change any part of it.",
+      "category": "design"
+    }
+  ]
+}

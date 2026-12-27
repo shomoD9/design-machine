@@ -1,0 +1,19 @@
+<!doctype html>
+<!-- The page inside "desma draw", which has no window. draw.js fills nothing in here: it draws on canvases of its own. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desma draws</title>
+<script type="module" src="draw.js"></script>
+<!-- Fetch the drawing modules together while WebKit reads the page. -->
+<link rel="modulepreload" href="engine.js">
+<link rel="modulepreload" href="pictures.js">
+<link rel="modulepreload" href="ui.js">
+<link rel="modulepreload" href="kinds.js">
+<link rel="modulepreload" href="colour.js">
+<link rel="modulepreload" href="words.js">
+<link rel="modulepreload" href="export.js">
+<link rel="modulepreload" href="files.js">
+</head>
+<body><div id="layer"></div><div id="toast"></div></body>
+</html>

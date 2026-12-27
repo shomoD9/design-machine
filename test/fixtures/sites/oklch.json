@@ -1,0 +1,187 @@
+{
+  "address": "http://site.test/oklch.html",
+  "name": "127.0.0.1",
+  "title": "Wattwerk",
+  "description": "",
+  "lang": "de",
+  "scheme": "light",
+  "colours": [
+    {
+      "value": "#E0ECD1",
+      "share": 0.4938,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#F9FAFB",
+      "share": 0.4316,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#009C61",
+      "share": 0.0612,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#2563EF",
+      "share": 0.0064,
+      "uses": [
+        "button"
+      ]
+    },
+    {
+      "value": "#101828",
+      "share": 0.0052,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#4C5361",
+      "share": 0.0012,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#FFFFFF",
+      "share": 0.0004,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#1018281F",
+      "share": 0.0003,
+      "uses": [
+        "border"
+      ]
+    }
+  ],
+  "darkColours": [
+    {
+      "value": "#E0ECD1",
+      "share": 0.4938,
+      "uses": [
+        "background"
+      ],
+      "light": "#E0ECD1"
+    },
+    {
+      "value": "#060A13",
+      "share": 0.4316,
+      "uses": [
+        "background"
+      ],
+      "light": "#F9FAFB"
+    },
+    {
+      "value": "#009C61",
+      "share": 0.0612,
+      "uses": [
+        "background"
+      ],
+      "light": "#009C61"
+    },
+    {
+      "value": "#49A0FF",
+      "share": 0.0064,
+      "uses": [
+        "button"
+      ],
+      "light": "#2563EF"
+    },
+    {
+      "value": "#E3E8EF",
+      "share": 0.0052,
+      "uses": [
+        "text"
+      ],
+      "light": "#101828"
+    },
+    {
+      "value": "#989DA5",
+      "share": 0.0012,
+      "uses": [
+        "text"
+      ],
+      "light": "#4C5361"
+    },
+    {
+      "value": "#FFFFFF",
+      "share": 0.0004,
+      "uses": [
+        "text"
+      ],
+      "light": "#FFFFFF"
+    },
+    {
+      "value": "#FFFFFF26",
+      "share": 0.0003,
+      "uses": [
+        "border"
+      ],
+      "light": "#1018281F"
+    }
+  ],
+  "fonts": [
+    {
+      "family": "system-ui",
+      "stack": "system-ui, sans-serif",
+      "role": "heading",
+      "size": 56,
+      "weight": 650,
+      "lead": 1.1,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    },
+    {
+      "family": "system-ui",
+      "stack": "system-ui, sans-serif",
+      "role": "body",
+      "size": 17,
+      "weight": 400,
+      "lead": 1.647,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    },
+    {
+      "family": "system-ui",
+      "stack": "system-ui, sans-serif",
+      "role": "button",
+      "size": 17,
+      "weight": 400,
+      "lead": 1.647,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": []
+    }
+  ],
+  "logos": [],
+  "pictures": [],
+  "words": {
+    "headline": "Strom aus dem Watt",
+    "sub": "Gezeitenkraft für Inseln und Häfen an der Nordsee.",
+    "cta": [
+      "Angebot anfragen"
+    ],
+    "nav": []
+  },
+  "radius": 8,
+  "notes": [
+    "The page does not say its name. The one here comes from its address."
+  ]
+}

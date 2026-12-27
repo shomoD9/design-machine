@@ -1,0 +1,255 @@
+// What an agent can do besides changing elements: look, export, rename, copy, remove, restore, go back and forth in the history,
+// comment and open. run_cli in cli.blood and use_tool in mcp.blood call these, so a command and a tool give the same answer.
+// Every fact they print is one line, and none of them says what to do about it.
+namespace server
+
+// A drawing waits for the ones before it, and each can be tried twice. The server ends the wait. This only stops a caller whose
+// server has stopped answering at all.
+priv const DRAW_MS: u64 = 900000
+priv const APP_ID: str = "dev.shomo.desma"
+priv const SCHEME: str = "desma"
+
+pub struct Drawn { pub facts: Vec<str>, pub data: Vec<u8> }
+
+// Numbers with commas between them, as --crop and --at take them.
+pub fn numbers(text: str, count: u64) -> Option<Vec<f64>> {
+    let list: Vec<f64> = []
+    for part in text.split(",") {
+        let .Ok(number) = try std.num.parse_f64(part.trim()) else { return .None }
+        if !(number > -1000000.0 && number < 1000000.0) { return .None }
+        list.push(number)
+    }
+    if list.len() == count { .Some(move list) } else { .None }
+}
+
+priv fn drawing_of(endpoint: Endpoint, path: str, request: str) -> Drawn needs { http.Client } fails { Refused, std.json.Bad } {
+    let reply = checked(endpoint, .Post, path, request, DRAW_MS)?
+    let body = reply.body.view_of()
+    let end = std.bytes.find_byte_opt(body, '\n') ?? fail Refused { status: 502, message: "desma sent no picture. Run desma ensure and try again." }
+    let facts: Vec<str> = []
+    let list = std.json.Cursor.new(body[0..end]).field("facts")?
+    while list.next_elem()? is .Some(item) { facts.push(item.as_str()?) }
+    Drawn { facts: move facts, data: body[end + 1..body.len].to_vec() }
+}
+
+// One page, a part of it, or with "all" every page on one sheet. The picture is a PNG.
+pub fn picture_of(endpoint: Endpoint, query: str, page: str, width: u64, crop: str) -> Drawn needs { http.Client } fails { Refused, std.json.Bad } {
+    let (id, request) = picture_request(endpoint, query, page, width, crop)?
+    drawing_of(endpoint, "/api/designs/$id/draw", request)?
+}
+
+priv fn picture_request(endpoint: Endpoint, query: str, page: str, width: u64, crop: str) -> (str, str)
+needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    if page == "all" && !crop.is_empty() { fail Refused { status: 400, message: "Give one page to crop." } }
+    let part = if crop.is_empty() { "null" } else {
+        let sides = numbers(crop, 4) ?? fail Refused { status: 400, message: "Give the crop as X,Y,W,H in page pixels." }
+        std.json.encode(sides)
+    }
+    let place = if page == "all" { page.clone() } else { page_id(endpoint, id, page)? }
+    (id, "{\"do\":\"picture\",\"page\":${quoted(place)},\"width\":$width,\"crop\":$part}")
+}
+
+// The kind of file that a name asks for by its ending, or nothing when it has another one.
+pub fn file_kind(path: str) -> str {
+    match file_extension(leaf_name(path)) {
+        "png" => "png"
+        "jpg" | "jpeg" => "jpg"
+        "pdf" => "pdf"
+        "zip" => "zip"
+        _ => ""
+    }
+}
+
+// Every page of a design as "page-1 (Cover)", for a message.
+priv fn page_names(design: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let pages = design.field("pages")?
+    while pages.next_elem()? is .Some(page) { names.push("${page.field("id")?.as_str()?} (${page.str_or("name", "")?})") }
+    names
+}
+
+// The same file that Download in the editor makes. One picture holds one page. A PDF and a zip hold them all.
+pub fn export_of(endpoint: Endpoint, query: str, kind: str, page: str, scale: f64, clear: bool) -> Drawn needs { http.Client } fails { Refused, std.json.Bad } {
+    let (id, request) = export_request(endpoint, query, kind, page, scale, clear)?
+    drawing_of(endpoint, "/api/designs/$id/draw", request)?
+}
+
+priv fn export_request(endpoint: Endpoint, query: str, kind: str, page: str, scale: f64, clear: bool) -> (str, str)
+needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    let document = checked(endpoint, .Get, "/api/designs/$id")?
+    let design = std.json.Cursor.new(document.body).field("design")?
+    let names = page_names(design)?
+    if page.is_empty() && names.len() > 1 && (kind == "png" || kind == "jpg") {
+        fail Refused { status: 409, message: "A .$kind file holds one page and this design has ${names.len()}: ${std.text.join(names, ", ")}. Name one with --page, or give a .pdf or a .zip file." }
+    }
+    let place = if page.is_empty() { "null" } else { quoted(resolve_page(design, page)?.field("id")?.as_str()?) }
+    (id, "{\"do\":\"export\",\"type\":\"$kind\",\"page\":$place,\"scale\":${std.json.encode(scale)},\"clear\":$clear}")
+}
+
+// A picture someone asked for is an ordinary file of theirs, unlike the private records in the state folder.
+pub fn write_file(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o644)?
+    try { file.write_all(bytes)? } catch {
+        e => {
+            file.abort()
+            fail e
+        }
+    }
+    file.commit_durable(.Stable)?
+}
+
+// A new name is a step in the history like any other change, signed by the agent that gave it.
+pub fn rename_to(endpoint: Endpoint, query: str, name: str, agent: str) -> () needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    check_name(name, id)?
+    let reply = checked(endpoint, .Post, "/api/designs/$id/agent",
+        "{\"ops\":[{\"op\":\"design.set\",\"set\":{\"name\":${quoted(name)}}}],\"page\":null,\"label\":\"Rename ${type_of(id)}\"${signature(agent)}}")?
+    let result = std.json.Cursor.new(reply.body).field("results")?.index(0)?
+    if !result.bool_or("ok", false)? { fail Refused { status: 409, message: result.str_or("error", "The name could not be changed.")? } }
+}
+
+pub fn copy_of(endpoint: Endpoint, query: str, name: str) -> str needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    let made = checked(endpoint, .Post, "/api/designs/$id/copy", if name.is_empty() { "" } else { "{\"name\":${quoted(name)}}" })?
+    std.json.Cursor.new(made.body).field("id")?.as_str()?
+}
+
+// Change a colour everywhere in the designs that use a brand, as the brand's page does. The brand itself is changed with apply.
+// One line for each design that had the colour, then one for each that could not be changed.
+pub fn recolour_of(endpoint: Endpoint, query: str, old: str, new: str) -> (Vec<str>, Vec<str>) needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = find_kind(endpoint, query, "brand")?
+    let reply = checked(endpoint, .Post, "/api/brands/$id/recolour", "{\"from\":${quoted(old)},\"to\":${quoted(new)}}", DRAW_MS)?
+    let value = std.json.Cursor.new(reply.body)
+    let changed: Vec<str> = []
+    let designs = value.field("designs")?
+    while designs.next_elem()? is .Some(item) {
+        let skipped = item.field("skipped")?.as_u64()?
+        changed.push("${item.field("id")?.as_str()?}\t${item.field("name")?.as_str()?.replace("\n", " ")}\t${item.field("count")?.as_u64()?} changed${if skipped > 0 { ", $skipped locked" } else { "" }}")
+    }
+    let failed: Vec<str> = []
+    let broken = value.field("broken")?
+    while broken.next_elem()? is .Some(item) { failed.push("${item.field("id")?.as_str()?}: ${item.field("error")?.as_str()?}") }
+    (changed, failed)
+}
+
+// Moves to removed/ in the state folder, from where restore brings it back. The answer is the ID that takes.
+pub fn remove_it(endpoint: Endpoint, query: str) -> str needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    let _ = checked(endpoint, .Delete, "/api/designs/$id")?
+    id
+}
+
+pub fn restore_it(endpoint: Endpoint, query: str) -> () needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = find_kind(endpoint, query, "removed")?
+    let _ = checked(endpoint, .Post, "/api/removed/$id/restore")?
+}
+
+// Twenty steps, newest first: number, who, label, time. A step that was taken back says so, because redo can still bring it.
+pub fn history_lines(endpoint: Endpoint, query: str) -> Vec<str> needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    let reply = checked(endpoint, .Get, "/api/designs/$id/history")?
+    let steps = std.json.Cursor.new(reply.body)
+    let lines: Vec<str> = []
+    while steps.next_elem()? is .Some(step) {
+        let time = std.time.format_rfc3339(std.time.Timestamp { ns: step.field("at")?.as_u64()?.to_i64() * 1000000 })
+        let label = step.str_or("label", "")?.replace("\n", " ").replace("\t", " ")
+        lines.push("${step.field("n")?.as_u64()?}\t${step.field("who")?.as_str()?}\t$label\t$time${if step.bool_or("undone", false)? { " undone" } else { "" }}")
+    }
+    lines
+}
+
+// Take back the last step, or bring back the one that was taken back. An agent takes back only its own unless `any` says so.
+pub fn step_design(endpoint: Endpoint, query: str, back: bool, any: bool, agent: str) -> str needs { http.Client } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    let reply = checked(endpoint, .Post, "/api/designs/$id/step", "{\"back\":$back,\"any\":$any${signature(agent)}}")?
+    let step = std.json.Cursor.new(reply.body)
+    "${step.field("n")?.as_u64()?}\t${step.field("who")?.as_str()?}\t${step.str_or("label", "")?}"
+}
+
+// A comment from Terminal waits for an agent. An agent can leave a note for the person.
+pub fn leave_comment(endpoint: Endpoint, query: str, page: str, text: str, at: str, agent: str) -> str
+needs { http.Client, std.sys.Clock, std.sys.Random } fails { Refused, std.json.Bad } {
+    let id = found_id(endpoint, query)?
+    if text.trim().is_empty() { fail Refused { status: 400, message: "Give the comment some words." } }
+    let document = checked(endpoint, .Get, "/api/designs/$id")?
+    let place = resolve_page(std.json.Cursor.new(document.body).field("design")?, page)?
+    let point = if at.is_empty() { "\"x\":null,\"y\":null" } else {
+        let sides = numbers(at, 2) ?? fail Refused { status: 400, message: "Give the point as X,Y in page pixels." }
+        "\"x\":${side(sides[0])},\"y\":${side(sides[1])}"
+    }
+    let person = endpoint.session.key.is_empty()
+    let by = if person { "you" } else { "claude" }
+    let comment = "c-${random_hex(6)?}"
+    let time = wall_ms()
+    let reply = checked(endpoint, .Post, "/api/designs/$id/run", "{\"client\":\"desma\",\"commands\":[{\"id\":\"${random_hex(16)?}\",\"at\":$time,\"do\":\"talk.add\",\"comment\":{\"id\":\"$comment\",\"page\":${raw(place.field("id")?)?},\"el\":null,\"ids\":[],$point,\"by\":\"$by\"${signature(agent)},\"at\":$time,\"text\":${quoted(text)},\"waiting\":$person,\"done\":false,\"replies\":[],\"on\":${quoted(place.str_or("name", "")?)}}}]}")?
+    if std.json.Cursor.new(reply.body).field("results")?.index(0)?.kind()? != .Null { fail Refused { status: 409, message: "The comment could not be added." } }
+    comment
+}
+
+// A link lets one browser in, once. With a design or a brand it leads there.
+pub fn link_to(endpoint: Endpoint, query: str) -> str needs { http.Client } fails { Refused, std.json.Bad } {
+    let body = if query.is_empty() { "" } else { "{\"design\":${quoted(found_id(endpoint, query)?)}}" }
+    std.json.Cursor.new(checked(endpoint, .Post, "/api/link", body)?.body).field("url")?.as_str()?
+}
+
+// Verify the bundle ID. Core Foundation reads both plist encodings.
+priv fn can_show(app: str) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        Native.is_editor(std.ffi.CStr.from_str(app) ?? return false)
+    }
+}
+
+// Prefer the app that supplied desma, then Desma.app in either Applications folder.
+pub fn mac_app() -> str needs { std.sys.Fs, std.sys.Env, Native } {
+    let exe = executable() ?? ""
+    let inside = "/Contents/MacOS/desma"
+    if exe.ends_with(inside) && can_show(exe[0..exe.len() - inside.len()]) { return exe[0..exe.len() - inside.len()].clone() }
+    let folders: Vec<str> = []
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { folders.push("$home/Applications") }
+    folders.push("/Applications")
+    for folder in folders {
+        if can_show("$folder/Desma.app") { return "$folder/Desma.app" }
+    }
+    ""
+}
+
+// Show a design to the person, in the app when there is one and in the browser otherwise.
+pub fn open_it(endpoint: Endpoint, query: str) -> ()
+needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, Native } fails { Refused, std.json.Bad, std.sys.IoError } {
+    let id = found_id(endpoint, query)?
+    if is_template(id) { fail Refused { status: 400, message: "Give a design or a brand. A template is opened by starting a design from it." } }
+    let app = mac_app()
+    let args: Vec<str> = []
+    if app.is_empty() { args.push(link_to(endpoint, id)?) } else {
+        // An app that is not running yet has to look at the same designs as this desma.
+        if std.sys.Env.var_non_empty("DESMA_STATE") is .Some(state) {
+            args.push("--env")
+            args.push("DESMA_STATE=$state")
+        }
+        args.push("-a")
+        args.push(app)
+        args.push(if is_brand(id) { "$SCHEME://brand?id=$id" } else { "$SCHEME://edit?design=$id" })
+    }
+    // Tests put a program of their own in place of the system's.
+    let program = std.sys.Env.var_non_empty("DESMA_OPEN") ?? "/usr/bin/open"
+    let done = std.sys.run_bytes(std.sys.Command { program, args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 30000000000 }, 65536)?
+    let shown = match done.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !shown { fail Refused { status: 500, message: "The design could not be shown. Run desma link to open it in a browser." } }
+}
+
+// Whether version a comes after version b, number by number.
+pub fn newer(a: str, b: str) -> bool {
+    let left = a.split(".")
+    let right = b.split(".")
+    for i in 0..3u64 {
+        let x = std.num.parse_u64(left.get_cloned(i) ?? "0") ?? 0
+        let y = std.num.parse_u64(right.get_cloned(i) ?? "0") ?? 0
+        if x != y { return x > y }
+    }
+    false
+}

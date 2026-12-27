@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- A light page: colours in CSS variables, dark values in a media block, a typeface from Google Fonts and a style sheet from
+     another origin. Read by scripts/read-site.mjs. -->
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>Harbour Bakery: bread from the quay</title>
+<meta name="description" content="A bakery on the quay that sells bread by subscription.">
+<meta property="og:site_name" content="Harbour Bakery">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;700&display=swap">
+<link rel="stylesheet" href="{{other}}/other.css">
+<style>
+  :root { --paper: #FFFDF8; --ink: #1D1A16; --quiet: var(--stone); --stone: #6B645A; --brand: 14 80% 45%; --line: #E5DED2; --panel: #F4EDE0; }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #15120E; --ink: #F5EFE4; --stone: #A79F92; --brand: 14 85% 60%; --line: #3A342B; --panel: #221D17; }
+    .plain { color: #FFD9A0; }
+  }
+  @media print { :root { --paper: #FF00FF; } }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: var(--paper); color: var(--ink); font: 400 18px/1.6 "Instrument Sans", sans-serif; }
+  header { display: flex; gap: 32px; align-items: center; padding: 20px 64px; border-bottom: 1px solid var(--line); }
+  header a { color: var(--ink); text-decoration: none; }
+  h1 { font-size: 72px; line-height: 1.05; letter-spacing: -0.02em; font-weight: 700; max-width: 900px; }
+  main { padding: 120px 64px; }
+  p { max-width: 640px; margin-top: 24px; color: var(--quiet); }
+  p a { color: hsl(var(--brand)); }
+  .button { display: inline-block; margin-top: 32px; padding: 14px 28px; border-radius: 9999px; background: hsl(var(--brand)); color: #fff; font-weight: 700; text-decoration: none; }
+  .second { background: none; border: 2px solid var(--ink); color: var(--ink); }
+  section { margin-top: 96px; padding: 48px; background: var(--panel); border-radius: 12px; }
+  .plain { color: #7A3B00; }
+  .band { height: 300px; margin-top: 48px; background: linear-gradient(90deg, #FFB47A, #E0502A 60%, rgba(224, 80, 42, 0.5)); }
+</style>
+</head>
+<body>
+  <header><a href="/"><b>Harbour</b></a><nav><a href="/bread">Bread</a> <a href="/subscribe">Subscriptions</a> <a href="/visit">Visit</a></nav></header>
+  <main>
+    <h1>Bread from the quay, at your door by seven</h1>
+    <p>We bake at night and cycle the loaves over before breakfast. Read <a href="/how">how it works</a>.</p>
+    <a class="button" href="/start">Start a subscription</a> <a class="button second" href="/visit">Visit the shop</a>
+    <section><h2>Three loaves</h2><p class="plain">Rye, wheat and a white tin loaf.</p></section>
+    <div class="band"></div>
+  </main>
+</body>
+</html>

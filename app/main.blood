@@ -1,0 +1,165 @@
+// Owns the Mac window, its startup view, and the ensure reply contract. Blood calls main,
+// and its runner calls shell, draw and update. host.m implements the Native calls.
+namespace app
+
+priv const PAGE_SLOT: u32 = 1u32
+priv const ENSURE_LIMIT: u64 = 4096u64
+
+// Native sends process completion and appearance wakes through one nonblocking pipe.
+extern service Native {
+    fn open() -> i32 = "desma_open"
+    fn is_dark() -> bool = "desma_is_dark"
+    fn place(host: u64, x: f32, y: f32, w: f32, h: f32, visible: bool) = "desma_place"
+    fn receive(mut reply: [u8]) -> i32 = "desma_receive"
+    fn connect(port: i32, token: [u8]) = "desma_connect"
+    fn retry() = "desma_retry"
+    fn close() = "desma_close"
+}
+
+@derive(Copy)
+pub enum Msg { Host, Retry }
+
+pub struct State {
+    fd: i32
+    dark: bool = false
+    error: str = ""
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Native, std.sys.Host } {
+        let fd = Native.open()
+        if fd < 0 { return 1u8 }
+
+        // Mount the page at the committed surface after each runner turn. The startup pipe
+        // begins readable so the first turn attaches the host without waiting for input.
+        let state = State { fd, dark: Native.is_dark() }
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        while runner.next(mut state, shell, { _win: ui.app.Main, state: State, mut v: ui.View<Msg> =>
+            draw(state, mut v)
+        }, update) {
+            let .Some(ix) = runner.find_slot(ui.app.MAIN) else { break }
+            let .Some(slot) = runner.take_slot(ix) else { break }
+            let surface = slot.session.scene.surfaces()
+            let handle = slot.sh.host_handle()
+            // The surface list is from the last draw, so a new error has to hide the page itself.
+            if surface.is_empty() || !state.error.is_empty() {
+                Native.place(handle, 0.0, 0.0, 0.0, 0.0, false)
+            } else {
+                let r = surface[0].rect
+                Native.place(handle, r.x, r.y, r.w, r.h, surface[0].visible)
+            }
+            runner.restore_slot(ix, move slot)
+        }
+
+        // Detach WebKit before releasing the window's host. The single window closes the runner.
+        let errors = runner.open_error_count()
+        Native.close()
+        runner.close()
+        if errors > 0u64 {
+            std.sys.Stdio.eprintln("Desma could not open its window.")
+            return 2u8
+        }
+        0u8
+    }
+}
+
+// Unified chrome uses the page's header for the traffic lights.
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Desma", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1440.0, 900.0)
+            min: .Some(ui.app.Size.new(900.0, 600.0))
+            toolbar: .Unified
+        }
+        theme: if s.dark { .Dark } else { .Light }
+    })
+    sh.fd(s.fd, .Host)
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    // Paint the ground before the host mounts and keep it under the failure view.
+    let ground = if s.dark { 0x0a0c20 } else { 0xdadce3 }
+    let base = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ground, 1.0)) })
+    v.stack("window", ui.Box.fill().with_style(base)) { mut v =>
+        if s.error.is_empty() {
+            v.surface("page", PAGE_SLOT, .Fill, .Fill)
+        } else {
+            // The error occupies the Blood scene so its button still works if WebKit is offline.
+            let ink = if s.dark { 0xf1f2fb } else { 0x0c1030 }
+            let fill = if s.dark { 0x272a39 } else { 0xffffff }
+            let headline = v.style(ui.Style {
+                color: .Some(ui.Color.from_rgb(ink, 1.0))
+                font: ui.Font.sized(19.0, 0u8)
+            })
+            let detail = v.style(ui.Style { color: .Some(ui.Color.from_rgb(ink, 1.0)) })
+            let button = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(fill, 1.0))
+                color: .Some(ui.Color.from_rgb(ink, 1.0))
+                radius: 6.0
+            })
+            v.col("failure", ui.Box.fill().with_pad_all(56.0).with_gap(12.0).with_justify(.Center)) { mut v =>
+                v.text("heading", "Desma could not start its server.", headline)
+                v.text_box("detail", s.error, .Fill, .Hug, detail)
+                v.button_box("retry", "Try again", .Fixed(110.0), .Fixed(34.0), button, .Retry)
+            }
+        }
+    }
+}
+
+// Require one JSON record and only the loopback address format produced by desma ensure.
+@derive(std.Json)
+priv struct EnsureReply {
+    url: str
+    token: str
+    version: str
+}
+
+priv fn parse_ensure(output: str) -> (i32, str) fails { std.Malformed } {
+    let line = if output.ends_with("\n") { output[0..output.len() - 1] } else { output }
+    if line.contains("\n") || line.contains("\r") { fail std.Malformed { at: 0u64 } }
+    let reply = std.json.decode<EnsureReply>(line) ?? fail std.Malformed { at: 0u64 }
+    let prefix = "http://127.0.0.1:"
+    if !reply.url.starts_with(prefix) || reply.version.is_empty() || reply.token.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let digits = reply.url[prefix.len()..reply.url.len()]
+    let port = std.num.parse_u64(digits) ?? fail std.Malformed { at: 0u64 }
+    if port == 0u64 || port > 65535u64 || digits != "$port" { fail std.Malformed { at: 0u64 } }
+
+    // Cookie octets exclude separators, spaces, controls and non-ASCII bytes.
+    for byte in std.bytes.of_str(reply.token) {
+        if byte < 33u8 || byte > 126u8 || byte == 34u8 || byte == 44u8 || byte == 59u8 || byte == 92u8 {
+            fail std.Malformed { at: 0u64 }
+        }
+    }
+    (port.to_i32(), reply.token.clone())
+}
+
+priv fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { Native } {
+    match msg {
+        .Retry => {
+            // Keep the ground visible while the host starts another asynchronous attempt.
+            s.error = ""
+            Native.retry()
+        }
+        .Host => {
+            s.dark = Native.is_dark()
+            let bytes = Vec.with_capacity<u8>(ENSURE_LIMIT)
+            for _ in 0u64..ENSURE_LIMIT { bytes.push(0u8) }
+            let length = Native.receive(mut bytes.items.slice_mut(0, ENSURE_LIMIT))
+            if length < 0 {
+                s.error = std.text.from_utf8_slice(bytes.view_of()[0..(-length).to_u64()]) ?? "desma ensure could not start the server."
+            } else if length > 0 {
+                // Only validated parts cross back to the cookie setter. Refused output stays private.
+                let line = std.text.from_utf8_slice(bytes.view_of()[0..length.to_u64()]) ?? ""
+                try {
+                    let (port, token) = parse_ensure(line)?
+                    Native.connect(port, std.bytes.of_str(token).view_of())
+                    s.error = ""
+                } catch {
+                    std.Malformed { .. } => s.error = "desma ensure returned an invalid server reply."
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+// Server package for desma. Blood links the JavaScriptCore and macOS adapters into the binary. draw.m loads WebKit by itself
+// and shares that with read.m and press.m, and cut.m loads Vision, so that no other command waits for them. None is therefore
+// named under frameworks.
+Package {
+    name: "server"
+    entry: "server.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Net, .Fs, .Env, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["desma_*"]
+        macos: Link {
+            c_sources: ["js.c", "platform.c", "draw.m", "cut.m", "read.m", "press.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["JavaScriptCore", "Foundation", "CoreFoundation"]
+        }
+    }
+}

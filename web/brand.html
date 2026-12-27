@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- One brand: its sections, and everything in them. brandpage.js fills it. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desma</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<script>/* The stored look, before the first paint: dark unless light was chosen (look.js). */ try { if (localStorage.getItem("look") === "light") document.documentElement.dataset.theme = "light"; } catch {}</script>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="brandpage.css">
+<script type="module" src="brandpage.js"></script>
+</head>
+<body class="brand">
+<header id="top"></header>
+<nav id="toc" aria-label="Sections"></nav>
+<main id="all"><p class="empty">Opening</p></main>
+<div id="layer"></div>
+<div id="toast" role="status"></div>
+</body>
+</html>

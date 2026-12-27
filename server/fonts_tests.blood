@@ -1,0 +1,228 @@
+// Exercises the font routes and their background workers with the server test harness. The archive client stand-in covers Google replies.
+namespace server
+
+const TEST_FACE: str = "/* latin */\n@font-face { font-family: 'Example'; font-weight: 100 900; src: url(https://fonts.gstatic.com/s/example/v1/one.woff2) format('woff2'); unicode-range: U+0000-00FF; }\n"
+const TEST_URL: str = "https://fonts.gstatic.com/s/example/v1/one.woff2"
+
+priv fn settle_fonts(mut s: Server) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    for _ in 0..1000u64 {
+        if s.font_jobs.is_empty() && s.font_queue.is_empty() { return }
+        fonts_tick(mut s, b"")
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "font routes check names and auth, and answer kept stylesheets with an ETag" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-font")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        private_directory("$root/fonts")?
+        let name = "D'Angelo & Co. 2-A"
+        let sheet = rewrite_font_sheet(TEST_FACE) ?? fail std.NotFound {}
+        unsynced("$root/fonts/${font_hash(std.text.lower(name))}.json", std.bytes.of_str(std.json.encode(sheet)))?
+        let leaf = font_leaf(TEST_URL)
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let route = "/api/fonts?family=D%27Angelo+%26+Co.+2-A"
+            assert call(http.TestReq.get(route).host(HOST)).status == 401
+            assert call(http.TestReq.get("$FONT_ROUTE$leaf").host(HOST)).status == 401
+            for query in ["", "ab%2Fcd", "ab%5Ccd", "a%00b", "ab%0Acd", "a%2Bb", "a%3Bb", "a_b", "a%22b", "a%25b"] {
+                assert call(request(.Get, "/api/fonts?family=$query")).status == 400
+            }
+            assert valid_family("École ４")
+            assert valid_family("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") && !valid_family("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            assert call(request(.Post, route)).status == 405
+            let answer = call(request(.Get, route))
+            assert answer.status == 200 && answer.header("Cache-Control") == .Some("no-cache")
+            assert answer.header("Content-Type") == .Some("text/css; charset=utf-8")
+            let css = TEST_FACE.replace(TEST_URL, "$FONT_ROUTE$leaf")
+            let tag = quoted(font_hash(css))
+            assert answer.body == std.bytes.of_str(css) && answer.header("ETag") == .Some(tag)
+            let again = call(request(.Get, route).header("If-None-Match", tag))
+            assert again.status == 304 && again.header("ETag") == .Some(tag) && again.body.is_empty()
+            assert call(request(.Get, "/font-axes.json")).header("Content-Type") == .Some("application/json")
+        }
+    }
+}
+
+test "font requests share a worker after a caller leaves and serve only files in a stored sheet" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-font")?
+        defer temp.close()?
+        let root = temp.path()
+        prepare_state(root)?
+        unsynced("$root/remote", std.bytes.of_str(TEST_FACE))?
+        let worker = stand_in(root, """
+            printf '%s\n' "$$4" >> asked
+            sleep 0.04
+            printf '200\n'
+            if [ "$$3" = family ]; then cat remote; else printf 'wOF2subset'; fi
+            """)?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, font_worker: worker.clone(), now: 1000 }
+        defer dispose(move s)
+        let first = http.ConnId { slot: 1, gen: 1 }
+        let next = http.ConnId { slot: 2, gen: 1 }
+        let later = http.ConnId { slot: 3, gen: 1 }
+        // Make the second request while the first has already started its own process.
+        assert font_family(mut s, "Example", first, "")?.is_none()
+        fonts_tick(mut s, b"")
+        assert font_family(mut s, "example", next, "")?.is_none()
+        assert s.font_jobs.len() == 1 && s.font_queue.is_empty()
+        font_disconnected(mut s, first)
+        settle_fonts(mut s)
+        let leaf = font_leaf(TEST_URL)
+        assert s.outbox.len() == 1 && body_to(s, next) == TEST_FACE.replace(TEST_URL, "$FONT_ROUTE$leaf")
+        assert std.sys.Fs.read_text("$root/asked")? == "Example\n"
+        assert (std.sys.Fs.lstat("$root/fonts")?.mode.to_u32() & 0o777) == 0o700
+        assert !regular("$root/fonts/$leaf")
+        let other = font_leaf("https://fonts.gstatic.com/s/other.woff2")
+        unsynced("$root/fonts/$other", b"wOF2other")?
+        assert font_file(mut s, other, next) is .Some(unknown) && unknown.status == 404
+        assert font_file(mut s, "../$leaf", next) is .Some(unsafe) && unsafe.status == 404
+        assert font_file(mut s, leaf, next).is_none()
+        assert font_file(mut s, leaf, later).is_none()
+        settle_fonts(mut s)
+        assert std.sys.Fs.read_text("$root/asked")? == "Example\n$TEST_URL\n"
+        assert std.sys.Fs.read_text("$root/fonts/$leaf")? == "wOF2subset"
+        assert body_to(s, later) == "wOF2subset"
+        // A browser holding the CSS can go straight to a file after a restart. No network worker is needed.
+        let state = std.sync.Mutex.new(Server { root: root.clone(), web: "web", port: 4187, token: TOKEN })
+        defer dispose(std.sync.Mutex.into_inner(move state))
+        provide { EditorApp(state) } {
+            let kept = call(request(.Get, "$FONT_ROUTE$leaf"))
+            assert kept.status == 200 && kept.body == b"wOF2subset"
+            assert kept.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            assert !kept.has_header("Access-Control-Allow-Origin")
+        }
+        // Damaged entries and deleting the cache during a sitting are both recoverable.
+        unsynced("$root/fonts/$leaf", b"")?
+        assert font_file(mut s, leaf, later).is_none()
+        settle_fonts(mut s)
+        assert std.sys.Fs.read_text("$root/fonts/$leaf")? == "wOF2subset"
+        unsynced("$root/fonts/${font_hash("example")}.json", b"broken")?
+        assert font_family(mut s, "Example", next, "")?.is_none()
+        settle_fonts(mut s)
+        std.sys.Fs.remove_tree("$root/fonts")?
+        assert font_file(mut s, leaf, next) is .Some(removed) && removed.status == 404
+        assert font_family(mut s, "Example", next, "")?.is_none()
+        settle_fonts(mut s)
+        assert directory("$root/fonts") && !regular("$root/fonts/$leaf")
+    }
+}
+
+test "a partial font answer leaves no sheet when the server stops and the next server can fetch it" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-font")?
+        defer temp.close()?
+        let root = temp.path()
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        {
+            let worker = stand_in(root, "printf '200\n@font-face {'; sleep 10")?
+            let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, font_worker: worker, now: 1000 }
+            defer dispose(move s)
+            assert font_family(mut s, "Example", conn, "")?.is_none()
+            for _ in 0..100u64 {
+                fonts_tick(mut s, b"")
+                if (s.font_jobs.any { job => !job.bytes.is_empty() }) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert s.font_jobs.len() == 1 && !s.font_jobs[0].bytes.is_empty() && s.outbox.is_empty()
+        }
+        assert !directory("$root/fonts")
+        unsynced("$root/remote", std.bytes.of_str(TEST_FACE))?
+        let worker = stand_in(root, "printf '200\n'; cat remote")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, font_worker: worker, now: 1000 }
+        defer dispose(move s)
+        assert font_family(mut s, "Example", conn, "")?.is_none()
+        settle_fonts(mut s)
+        assert sent_to(s, conn).starts_with("HTTP/1.1 200") && directory("$root/fonts")
+    }
+}
+
+test "missing font families stay missing for ten minutes and failed downloads get ten seconds" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-font")?
+        defer temp.close()?
+        let root = temp.path()
+        let worker = stand_in(root, "if [ \"$$4\" = Missing ]; then echo 404; else echo 503; fi")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, font_worker: worker, now: 1000 }
+        defer dispose(move s)
+        let one = http.ConnId { slot: 1, gen: 1 }
+        let two = http.ConnId { slot: 2, gen: 1 }
+        assert font_family(mut s, "Missing", one, "")?.is_none()
+        assert font_family(mut s, "Offline", two, "")?.is_none()
+        settle_fonts(mut s)
+        assert sent_to(s, one).starts_with("HTTP/1.1 404") && sent_to(s, two).starts_with("HTTP/1.1 503")
+        assert !directory("$root/fonts")
+        s.now += 9999
+        let .Some(offline) = font_family(mut s, "Offline", one, "")? else { assert false; return }
+        assert offline.status == 503 && s.font_queue.is_empty()
+        s.now += 1
+        assert font_family(mut s, "Offline", one, "")?.is_none()
+        s.now = 600999
+        let .Some(missing) = font_family(mut s, "Missing", one, "")? else { assert false; return }
+        assert missing.status == 404 && s.font_queue.len() == 1
+        s.now += 1
+        assert font_family(mut s, "Missing", one, "")?.is_none()
+    }
+}
+
+test "font workers cannot keep too many bytes or a broken file, and trimming keeps recent subsets" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("desma-font")?
+        defer temp.close()?
+        let root = temp.path()
+        private_directory("$root/fonts")?
+        let sheet = rewrite_font_sheet(TEST_FACE) ?? fail std.NotFound {}
+        unsynced("$root/fonts/${font_hash("example")}.json", std.bytes.of_str(std.json.encode(sheet)))?
+        let worker = stand_in(root, "printf '200\nwOF2'; head -c 10485757 /dev/zero")?
+        let s = Server { root: root.clone(), web: "web", port: 4187, token: TOKEN, font_worker: worker, now: 1000 }
+        defer dispose(move s)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        let leaf = font_leaf(TEST_URL)
+        assert font_file(mut s, leaf, conn).is_none()
+        settle_fonts(mut s)
+        assert sent_to(s, conn).starts_with("HTTP/1.1 503") && !regular("$root/fonts/$leaf")
+        assert !font_file_ok(b"") && !font_file_ok(b"OTTO") && font_file_ok(b"wOF2subset")
+        assert rewrite_font_sheet(TEST_FACE.replace(TEST_URL, "https://fonts.gstatic.com.bad/file")).is_none()
+        let quoted = rewrite_font_sheet(TEST_FACE.replace(TEST_URL, " '$TEST_URL' ")) ?? fail std.NotFound {}
+        assert quoted.css == TEST_FACE.replace(TEST_URL, " '$FONT_ROUTE$leaf' ")
+        // Simulate an older and a recent entry by moving the clock past the first one but inside the second one's day.
+        unsynced("$root/fonts/$leaf", b"wOF2old")?
+        let stamp = (std.sys.Fs.lstat("$root/fonts/$leaf")?.modified.ns / 1000000).to_u64()
+        std.sys.Clock.sleep(std.time.millis(15))
+        let recent = font_leaf("https://fonts.gstatic.com/s/recent")
+        unsynced("$root/fonts/$recent", b"wOF2recent")?
+        assert trim_fonts("$root/fonts", stamp + FONT_DAY + 1, 0)
+        assert !regular("$root/fonts/$leaf") && regular("$root/fonts/$recent")
+    }
+}
+
+test "Google Fonts asks for the known axes first, distinguishes an absent family and refuses other hosts" {
+    provide { std.sys.Host } {
+        let shelf = std.sync.Shared.new_mutex(Shelf { answers: [
+            Answer { part: "Instrument+Serif:ital@0;1", body: std.bytes.of_str(TEST_FACE) },
+            Answer { part: "Missing", status: 400, body: b"The requested font families are not available." },
+            Answer { part: "Refused", status: 400, body: b"Bad request" },
+            Answer { part: TEST_URL, status: 302, header: "Location", value: "https://another.example/one.woff2" }
+        ] })
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Archives(shelf) } {
+            let until = mono_ms() + 5000
+            assert fetch_font("family", "Instrument Serif", "web/font-axes.json", until)?.0 == 200
+            let first = asked_of(shelf, "Instrument+Serif")
+            assert first.len() == 1 && first[0].url == "${SHEET_HOST}css2?family=Instrument+Serif:ital@0;1&display=swap"
+            assert first[0].agent == SAFARI_AGENT && first[0].headers == 1
+            assert fetch_font("family", "Missing", "web/font-axes.json", until)?.0 == 404
+            let tried = asked_of(shelf, "Missing")
+            assert tried.len() == 6 && tried[0].url.contains(":ital,wght@0,100..900;1,100..900")
+            assert tried[5].url.ends_with("family=Missing&display=swap")
+            assert fetch_font("family", "Refused", "web/font-axes.json", until)?.0 == 503
+            let redirected: Option<(u16, Vec<u8>)> = try fetch_font("file", TEST_URL, "", until)
+            assert redirected.is_none() && asked_of(shelf, "another.example").is_empty()
+        }
+    }
+}

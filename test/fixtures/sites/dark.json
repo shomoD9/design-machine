@@ -1,0 +1,121 @@
+{
+  "address": "http://site.test/dark.html",
+  "name": "Nightjar",
+  "title": "Nightjar",
+  "description": "",
+  "lang": "en",
+  "scheme": "dark",
+  "colours": [
+    {
+      "value": "#0B0D12",
+      "share": 0.9667,
+      "uses": [
+        "background",
+        "text"
+      ]
+    },
+    {
+      "value": "#FFFFFF0A",
+      "share": 0.0141,
+      "uses": [
+        "background"
+      ]
+    },
+    {
+      "value": "#E8E6F0",
+      "share": 0.0103,
+      "uses": [
+        "text"
+      ]
+    },
+    {
+      "value": "#C6FF4A",
+      "share": 0.0063,
+      "uses": [
+        "button"
+      ]
+    },
+    {
+      "value": "#A8A4BC",
+      "share": 0.0023,
+      "uses": [
+        "text",
+        "link"
+      ]
+    },
+    {
+      "value": "#FFFFFF1F",
+      "share": 0.0003,
+      "uses": [
+        "border"
+      ]
+    }
+  ],
+  "darkColours": [],
+  "fonts": [
+    {
+      "family": "Departure",
+      "stack": "Departure, monospace",
+      "role": "heading",
+      "size": 64,
+      "weight": 400,
+      "lead": null,
+      "track": 0,
+      "upper": true,
+      "italic": false,
+      "google": false,
+      "files": [
+        "http://site.test/fonts/DepartureMono-Regular.otf",
+        "http://site.test/fonts/never-asked-for.woff2"
+      ]
+    },
+    {
+      "family": "Departure",
+      "stack": "Departure, monospace",
+      "role": "body",
+      "size": 16,
+      "weight": 400,
+      "lead": 1.5,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": [
+        "http://site.test/fonts/DepartureMono-Regular.otf",
+        "http://site.test/fonts/never-asked-for.woff2"
+      ]
+    },
+    {
+      "family": "Departure",
+      "stack": "Departure, monospace",
+      "role": "button",
+      "size": 16,
+      "weight": 400,
+      "lead": 1.5,
+      "track": 0,
+      "upper": false,
+      "italic": false,
+      "google": false,
+      "files": [
+        "http://site.test/fonts/DepartureMono-Regular.otf",
+        "http://site.test/fonts/never-asked-for.woff2"
+      ]
+    }
+  ],
+  "logos": [],
+  "pictures": [],
+  "words": {
+    "headline": "Hear what flies at night",
+    "sub": "A recorder for the garden that names the birds and bats it hears.",
+    "cta": [
+      "Order a recorder"
+    ],
+    "nav": [
+      "Listen",
+      "Field notes",
+      "Price"
+    ]
+  },
+  "radius": 6,
+  "notes": []
+}

@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- An inline SVG logo that leans on the page for everything: currentColor, variables, classes, <use> of a symbol elsewhere, a
+     gradient in another drawing. It also carries a script, a handler and a link that must not come along. Read by scripts/read-site.mjs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kestrel Maps</title>
+<style>
+  :root { --wing: #F2B705; }
+  body { margin: 0; font: 16px/1.5 Georgia, serif; color: #222; }
+  /* The light page leaves its ground to the browser. Only the dark one states it. */
+  @media (prefers-color-scheme: dark) { body { background: #101314; color: #EEE; } }
+  header { display: flex; gap: 24px; align-items: center; padding: 16px 40px; background: #0F3D3E; color: #F7F3E8; }
+  header a { color: inherit; }
+  .mark .tail { fill: var(--wing); }
+  .mark .line { stroke: currentColor; stroke-width: 2px; fill: none; opacity: 0.5; }
+  .turned { transform: rotate(90deg); transform-origin: 12px 12px; }
+  main { padding: 64px 40px; }
+</style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs><linearGradient id="dusk"><stop offset="0" stop-color="#E0502A"/><stop offset="1" style="stop-color: rgb(224 80 42 / 0.25)"/></linearGradient></defs>
+    <symbol id="wing" viewBox="0 0 10 10"><path d="M0 0h10v10z" fill="currentColor"/><path d="M0 0v10h10z" fill="var(--wing)"/><circle cx="5" cy="5" r="1"/></symbol>
+  </svg>
+  <header>
+    <a href="/" aria-label="Kestrel Maps, home"><svg class="mark" width="120" height="24" viewBox="0 0 120 24" onload="document.title='changed by a handler'" onclick="alert(1)">
+      <title>Kestrel</title>
+      <script>document.title = "changed by a script"</script>
+      <style>.word { fill: currentColor }</style>
+      <use href="#wing" x="0" y="2" width="20" height="20" fill="#7FD1AE"/>
+      <path class="tail" d="M26 2h10v20h-10z"/>
+      <path class="line" d="M40 12h20"/>
+      <a href="javascript:alert(1)"><path class="word" d="M64 4h20v16h-20z"/></a>
+      <rect class="turned" x="2" y="10" width="20" height="4" fill="url(#dusk)"/>
+      <g style="display:none"><path d="M0 0h120v24h-120z" fill="red"/></g>
+      <foreignObject width="10" height="10"><p>not a drawing</p></foreignObject>
+    </svg></a>
+    <nav><a href="/maps">Maps</a><a href="/walks">Walks</a><button aria-expanded="false">More</button></nav>
+    <button><svg width="20" height="20" viewBox="0 0 20 20"><path d="M2 5h16M2 10h16M2 15h16" stroke="currentColor"/></svg></button>
+  </header>
+  <main><h1>Maps drawn on foot</h1><p>Every path on them has been walked this year.</p></main>
+</body>
+</html>
