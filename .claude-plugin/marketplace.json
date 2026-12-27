@@ -16,7 +16,7 @@
       "name": "design-machine",
       "source": {
         "source": "url",
-        "url": "https://github.com/shomoD9/desma.git",
+        "url": "https://github.com/shomoD9/design-machine.git",
         "ref": "design-machine-0.4.0"
       },
       "description": "The older Design Machine plugin, for people who already use it. Desma takes its place.",

@@ -17,7 +17,7 @@ Then press **Connect an agent** in the app. It has the steps for Claude, Claude 
 ### The Claude Code plugin
 
 ```bash
-claude plugin marketplace add shomoD9/desma
+claude plugin marketplace add shomoD9/design-machine
 ```
 
 ```bash
@@ -55,7 +55,7 @@ An app you build has the same identity as the released one and opens the same de
 
 ## If you had Design Machine
 
-This repository held the Design Machine plugin before. Desma takes its place. The older plugin, for Mac, Windows and Linux, is at the tag [`design-machine-0.4.0`](https://github.com/shomoD9/desma/tree/design-machine-0.4.0), and an installed copy keeps working. Designs made with it stay in `~/DesignMachine/`, and Desma doesn't open them.
+This repository held the Design Machine plugin before. Desma takes its place. The older plugin, for Mac, Windows and Linux, is at the tag [`design-machine-0.4.0`](https://github.com/shomoD9/design-machine/tree/design-machine-0.4.0), and an installed copy keeps working. Designs made with it stay in `~/DesignMachine/`, and Desma doesn't open them.
 
 ## Licence
 
