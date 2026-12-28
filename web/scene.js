@@ -125,26 +125,26 @@ function run(p, values) {
 // looks more important than another.
 const FAR = 17, NEAR = 12.4, EYE = 1.35, height = (tall, page) => Math.sqrt(tall * tall * 0.8 / page);
 // Where the page is in the finished picture, in CSS pixels, so that home.js can put a button exactly on it.
-export function sheetAt(w, t, { page = 0.8, tall = 6.4, at = 0, low = 0.12, zoom = 1.55, high = 0 } = {}) {
+export function sheetAt(w, t, { page = 0.8, tall = 6.4, at = 0, low = 0.12, zoom = 1.55, high = 0, eye = 0 } = {}) {
   const up = height(tall, page), k = zoom / FAR * t, y = (metres) => t / 2 - (metres - EYE - high) * k + low * t;
-  return { x: w / 2 + (at - up * page / 2) * k, y: y(up), w: up * page * k, h: up * k };
+  return { x: w / 2 + (at - eye - up * page / 2) * k, y: y(up), w: up * page * k, h: up * k };
 }
 // `at` for a page whose middle should stand this far across the picture, 0 to 1.
 export const across = (w, t, part, zoom = 1.55) => (part - 0.5) * w / t * FAR / zoom;
 
 /* Draws the scene into `to`, a canvas, `w` by `t` CSS pixels at `d` device pixels each.
    `page` is the sheet's width over its height, `tall` how large it is in metres of that world, `at` how far right of the
-   middle it stands, `low` how far we look up, `zoom` how close we are, `figure` where along the page the person seems to
+   middle it stands, `low` how far we look up, `zoom` how close we are, `eye` how far right we stand, `figure` where along the page the person seems to
    stand, from -1 at its left edge to 1 at its right, or null for nobody. `melt` is the part of the height, from the bottom, over which the
    points thin out into the ground below. `open` leaves the page see-through, so
    that something behind the canvas shows on it and the person still stands in front. Over the lowest `edge` of the height the
    ground breaks up into grains and gives way to `under`, the colour of what follows the picture. */
-export function paint(to, w, t, { inks = INKS.night, page = 0.8, tall = 6.4, at = 0, low = 0.12, zoom = 1.55, high = 0, figure = 0.5, melt = 0, open = false, edge = 0, under = inks.ground, seed = 3, d = Math.min(2, globalThis.devicePixelRatio || 1) } = {}) {
+export function paint(to, w, t, { inks = INKS.night, page = 0.8, tall = 6.4, at = 0, low = 0.12, zoom = 1.55, high = 0, eye = 0, figure = 0.5, melt = 0, open = false, edge = 0, under = inks.ground, seed = 3, d = Math.min(2, globalThis.devicePixelRatio || 1) } = {}) {
   ready(); const W = Math.round(w * d), H = Math.round(t * d), c = gl.canvas; if (c.width !== W || c.height !== H) { c.width = W; c.height = H; } gl.viewport(0, 0, W, H);
-  const up = height(tall, page), stands = figure == null ? 0 : (NEAR / FAR) * (at + figure * up * page * 0.5) - at, i = Object.fromEntries(["ground", "point", "deep", "sheet", "somebody"].map((k) => [k.toUpperCase(), rgb(inks[k])]));
+  const up = height(tall, page), stands = figure == null ? 0 : eye + (NEAR / FAR) * (at + figure * up * page * 0.5 - eye) - at, i = Object.fromEntries(["ground", "point", "deep", "sheet", "somebody"].map((k) => [k.toUpperCase(), rgb(inks[k])]));
   gl.bindTexture(gl.TEXTURE_2D, texture); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
   gl.bindFramebuffer(gl.FRAMEBUFFER, target); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-  run(light, { R: [W, H], PAGE: [up * page, up], X: 0, Y: high, Z: zoom, T: figure == null ? 0 : 1, AT: at, LOW: low, FIGX: stands });
+  run(light, { R: [W, H], PAGE: [up * page, up], X: eye, Y: high, Z: zoom, T: figure == null ? 0 : 1, AT: at, LOW: low, FIGX: stands });
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); run(points, { R: [W, H], D: 0.45 + d * 0.55, SEED: seed, MELT: melt, OPEN: open ? 1 : 0, EDGE: edge, PAGE: rgb(under), ...i });
   to.width = W; to.height = H; to.getContext("2d").drawImage(c, 0, 0);
 }

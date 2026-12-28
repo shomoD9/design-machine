@@ -40,6 +40,10 @@ If the app isn't on your Mac, your agent asks to install it. The plugin has thre
 
 Your designs stay on your Mac. The app goes online for typefaces from Google Fonts, for photo searches in six open archives, for addresses that you or your agent give it, and once a day to see whether there is a new version. It counts nothing and has no account. Your agent has its own terms.
 
+## What it is written in
+
+The server, the `desma` command and the Mac window are written in [Blood](https://github.com/anomalyco/blood), a language that compiles to native code, with a little C and Objective-C where macOS needs it. The editor inside the window is plain JavaScript. GitHub doesn't know Blood yet, so its language bar on this page leaves those files out.
+
 ## Build it yourself
 
 You need a Mac with Apple silicon, Xcode's command line tools, Node, and [Blood](https://github.com/anomalyco/blood) 0.0.19.
